@@ -1,12 +1,19 @@
 name: Release
 
-# Pushing a tag like v0.1.0 builds the .vsix and attaches it to a GitHub release.
+# Pushing a tag like v0.2.0 builds the .vsix, publishes it to the Visual Studio Marketplace
+# and attaches it to a GitHub release.
+#
+# No token is stored anywhere. The Marketplace trusts this workflow in this repository through
+# a "Trusted Publishing" policy of the publisher, set up once at
+# https://marketplace.visualstudio.com/manage (repository owner, repository, workflow: release.yml).
 on:
   push:
     tags: ['v*']
 
 permissions:
   contents: write
+  # Lets the job prove to the Marketplace which repository and workflow it is.
+  id-token: write
 
 jobs:
   release:
@@ -17,9 +24,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: The tag must name the version in package.json
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
       - run: npm ci
       - run: npm run verify
       - run: npm run package
+      # The file that is published is the one that goes into the GitHub release.
+      # A version that is already on the Marketplace is left alone, so the job can be run again.
+      - name: Publish to the Visual Studio Marketplace
+        run: npx vsce publish --oidc --packagePath *.vsix --skip-duplicate
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
