@@ -1,10 +1,22 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
-import { projectFolderName } from '../../src/core/claude';
+import { isProjectFolderOf, projectFolderName } from '../../src/core/claude';
 import { findCodexExecutable } from '../../src/core/codexExe';
 import { formatBytes, relativeTime } from '../../src/core/format';
-import { dropLines, hasAnyFile, isUuid, mapLimit, readFirstLine, readHead, readTail, removeEmptyTree, treeStats, uuidsIn } from '../../src/core/fsx';
+import {
+  completeLinesLength,
+  dropLines,
+  hasAnyFile,
+  isUuid,
+  mapLimit,
+  readFirstLine,
+  readHead,
+  readTail,
+  removeEmptyTree,
+  treeStats,
+  uuidsIn,
+} from '../../src/core/fsx';
 import { looksLikeClaude, parsePs, parseTasklist } from '../../src/core/processes';
 import { contentText, oneLine, parseJsonObject, promptToTitle, stripWrappers } from '../../src/core/text';
 import { age, mkdir, scratch, write } from './helpers';
@@ -70,6 +82,20 @@ describe('ids and folder names', () => {
     expect(projectFolderName('/home/me/my.app')).toBe('-home-me-my-app');
     expect(projectFolderName('d:\\文件\\x')).toBe('d-----x');
   });
+
+  it('cuts long folder names the way Claude Code does, and recognises them whatever hash they end in', () => {
+    // The expected name was produced by the function in Claude Code 2.1.333 itself.
+    const deep = `C:\\work\\${'deep-folder\\'.repeat(20)}app`;
+    const name = projectFolderName(deep);
+    expect(name).toHaveLength(207);
+    expect(name.slice(195)).toBe('lder--7gw05l');
+    expect(isProjectFolderOf(name, deep, false)).toBe(true);
+    expect(isProjectFolderOf(`${name.slice(0, 200)}-1a2b3c`, deep, false)).toBe(true); // another build, another hash
+    expect(isProjectFolderOf(name, `${deep}2`, false)).toBe(true); // indistinguishable without the hash
+    expect(isProjectFolderOf(name, deep.replace('work', 'play'), false)).toBe(false);
+    expect(isProjectFolderOf('d--Work-Alpha', 'D:\\work\\alpha', false)).toBe(false);
+    expect(isProjectFolderOf('d--Work-Alpha', 'D:\\work\\alpha', true)).toBe(true);
+  });
 });
 
 describe('processes', () => {
@@ -105,6 +131,16 @@ describe('file helpers', () => {
     expect((await readTail(file, 10 ** 9)).length).toBe(fs.statSync(file).size);
     expect(await readFirstLine(write(path.join(scratch(), 'b.txt'), 'x'.repeat(5000)), 1000)).toBeUndefined();
     expect(await readFirstLine(write(path.join(scratch(), 'c.txt'), 'no newline'))).toBe('no newline');
+  });
+
+  it('finds where the last complete line of a file ends', async () => {
+    const file = write(path.join(scratch(), 'a.jsonl'), `{"a":1}\n${'x'.repeat(150_000)}\n{"half":`);
+    const size = fs.statSync(file).size;
+    expect(await completeLinesLength(file, size)).toBe(8 + 150_001);
+    expect(await completeLinesLength(file, 8 + 150_001)).toBe(8 + 150_001);
+    expect(await completeLinesLength(file, 100)).toBe(8);
+    expect(await completeLinesLength(file, 5)).toBe(0);
+    expect(await completeLinesLength(write(path.join(scratch(), 'b.jsonl'), ''), 0)).toBe(0);
   });
 
   it('measures a folder', async () => {

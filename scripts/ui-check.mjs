@@ -4,17 +4,24 @@
 //   npm run test:integration   (once; it downloads the VS Code used here)
 //   npm run test:ui
 //   node scripts/ui-check.mjs --vsix session-sweeper-0.1.0.vsix   (checks the packaged extension instead)
+//   node scripts/ui-check.mjs --only "package"                    (runs only the steps whose name contains this)
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { launchDemo } from './lib/vscode.mjs';
 
 const vsixFlag = process.argv.indexOf('--vsix');
-const demo = await launchDemo(vsixFlag > 0 ? { vsix: resolve(process.argv[vsixFlag + 1]) } : {});
+// File dialogs drawn by VS Code itself can be typed into; the operating system's cannot.
+const demo = await launchDemo({ settings: { 'files.simpleDialog.enable': true }, ...(vsixFlag > 0 ? { vsix: resolve(process.argv[vsixFlag + 1]) } : {}) });
 const { page, rows, data } = demo;
 let failed = false;
 
+const onlyFlag = process.argv.indexOf('--only');
+const only = onlyFlag > 0 ? process.argv[onlyFlag + 1] : undefined;
 const step = async (name, run) => {
+  if (only && !name.includes(only)) {
+    return;
+  }
   process.stdout.write(`- ${name} ... `);
   await run();
   console.log('ok');
@@ -116,7 +123,7 @@ try {
   // "Copy Conversation ID" is deliberately not clicked: the clipboard belongs to whoever runs this.
   await step('the context menu offers every action and opens a preview', async () => {
     await demo.row('Offline sync design').click({ button: 'right' });
-    for (const name of ['Preview Conversation', 'Reveal Transcript in File Manager', 'Copy Conversation ID', 'Delete Conversation…', 'Delete Permanently…']) {
+    for (const name of ['Preview Conversation', 'Reveal Transcript in File Manager', 'Copy Conversation ID', 'Export Conversation…', 'Delete Conversation…', 'Delete Permanently…']) {
       assert.equal(await menuItem(name).count(), 1, name);
     }
     await page.waitForTimeout(400); // a click right after a menu opens is ignored
@@ -180,6 +187,59 @@ try {
     await demo.row('Leftovers').waitFor({ state: 'detached' });
     assert.equal(readdirSync(temp).length, 1, 'only the temp folder of a living conversation is left');
     assert.ok(existsSync(join(data.claude, 'projects', 'D--projects-web-shop', 'memory', 'MEMORY.md')), 'memory notes stay');
+  });
+
+  await step('a conversation leaves in a package and comes back into another folder', async () => {
+    await page.waitForTimeout(1500); // see above
+    const title = 'Migrate the test suite to Vitest';
+    const file = join(demo.work, 'vitest.tgz');
+    const landing = join(demo.work, 'landing');
+    mkdirSync(landing);
+    /** Answers a file dialog by typing the path. */
+    const answer = async (path) => {
+      const input = page.locator('.quick-input-widget input.input');
+      await input.waitFor();
+      await input.fill(path);
+      await page.waitForTimeout(600); // the dialog looks the path up before it accepts it
+      await page.locator('.quick-input-widget a.monaco-button').first().click(); // "OK", or what the extension calls the action
+    };
+
+    await demo.row(title).click({ button: 'right' });
+    await page.waitForTimeout(400);
+    await menuItem('Export Conversation…').click();
+    await answer(file);
+    await toast(`Exported "${title}"`).waitFor();
+    assert.ok(existsSync(file), 'the package was written');
+    assert.equal(await demo.row(title).count(), 1, 'exporting leaves the conversation where it is');
+
+    await page.waitForTimeout(1500);
+    await clickRowAction(title, 'Delete');
+    await dialogButton('Delete Permanently').click();
+    await demo.row(title).waitFor({ state: 'detached' });
+
+    await page.waitForTimeout(1500);
+    await titleAction('More Actions').click();
+    await page.waitForTimeout(400);
+    await menuItem('Import Conversations…').click();
+    await answer(file);
+    // Its folder does not exist on this machine, so the extension asks where it belongs.
+    await page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: 'Choose a Folder…' }).click();
+    await answer(landing);
+    await dialog.waitFor();
+    const question = await dialog.innerText();
+    assert.match(question, /Import "Migrate the test suite to Vitest"\?/);
+    // VS Code writes drive letters in lower case, and so does the Claude Code that runs inside it.
+    assert.ok(question.toLowerCase().includes(`it will be in the claude code history of ${landing.toLowerCase()}.`), question);
+    assert.ok(question.includes('On the other machine it was in D:\\projects\\web-shop.'), question);
+    await dialogButton('Import').click();
+    await toast(`Imported "${title}".`).waitFor();
+    await demo.row(title).waitFor();
+    await demo.row('landing').waitFor();
+    const folder = join(data.claude, 'projects', landing.replace(/[^a-zA-Z0-9]/g, '-'));
+    const [transcript] = readdirSync(folder).filter((name) => name.endsWith('.jsonl'));
+    const lastLine = readFileSync(join(folder, transcript), 'utf8').trimEnd().split('\n').at(-1);
+    const note = JSON.parse(lastLine);
+    assert.deepEqual({ ...note, relocatedCwd: note.relocatedCwd.toLowerCase() }, { type: 'relocated', sessionId: transcript.slice(0, -'.jsonl'.length), relocatedCwd: landing.toLowerCase() });
   });
 
   console.log('All interface checks passed.');

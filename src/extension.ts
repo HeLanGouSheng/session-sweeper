@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { ExportResult, ImportOutcome } from './core/transfer';
 import type { CleanResult, DeletionOutcome, LeftoverGroup, SessionInfo } from './core/types';
 import { VIEW_ID, inView, registerCommands } from './ui/commands';
 import { Controller, uid } from './ui/controller';
@@ -19,6 +20,10 @@ export interface SweeperApi {
   visibleTitles(): string[];
   /** The text of the preview document of a conversation. */
   preview(id: string): Promise<string>;
+  /** Packs Claude Code conversations into a package file without asking. `ids` are `provider:key` strings. */
+  exportSessions(ids: string[], file: string): Promise<ExportResult>;
+  /** Imports everything in a package into one working folder without asking, replacing copies that are already there. */
+  importPackage(file: string, cwd: string, mode: DeleteMode): Promise<ImportOutcome[]>;
 }
 
 /** How long a loaded list is considered fresh when the view is shown again. */
@@ -26,7 +31,7 @@ const STALE_AFTER_MS = 15_000;
 
 export function activate(context: vscode.ExtensionContext): SweeperApi {
   const log = vscode.window.createOutputChannel('Session Sweeper', { log: true });
-  const controller = new Controller(log);
+  const controller = new Controller(log, String((context.extension.packageJSON as { version?: unknown }).version ?? ''));
   const tree = new SessionTree(controller);
   const view = vscode.window.createTreeView<Node>(VIEW_ID, { treeDataProvider: tree, canSelectMany: true, showCollapseAll: true });
   let loadedAt = 0;
@@ -52,7 +57,8 @@ export function activate(context: vscode.ExtensionContext): SweeperApi {
     }
     void vscode.commands.executeCommand('setContext', 'sessionSweeper.state', name);
     void vscode.commands.executeCommand('setContext', 'sessionSweeper.filterActive', state.filter !== undefined);
-    view.message = state.filter ? vscode.l10n.t('Conversations containing "{0}"', state.filter.query) : undefined;
+    // Not when nothing matched: the view says so itself then, and newer VS Code versions hide that while a message is set.
+    view.message = state.filter && shown > 0 ? vscode.l10n.t('Conversations containing "{0}"', state.filter.query) : undefined;
   };
   /** The menus mark the active grouping and sorting; they read it from these context keys. */
   const syncOptions = (): void => {
@@ -115,6 +121,23 @@ export function activate(context: vscode.ExtensionContext): SweeperApi {
         throw new Error(`No conversation ${id}`);
       }
       return (await vscode.workspace.openTextDocument(previewUri(session))).getText();
+    },
+    exportSessions: (ids, file) => {
+      const wanted = new Set(ids);
+      return controller.exportSessions(
+        controller.state.claude.sessions.filter((session) => wanted.has(uid(session))),
+        file,
+      );
+    },
+    importPackage: async (file, cwd, mode) => {
+      const { conversations } = await controller.readPackage(file);
+      await controller.refresh();
+      const items = conversations.map((conversation) => ({
+        conversation,
+        cwd,
+        replace: controller.state.claude.sessions.filter((session) => session.id.toLowerCase() === conversation.id.toLowerCase()),
+      }));
+      return controller.importPackage(file, items, mode);
     },
   };
 }

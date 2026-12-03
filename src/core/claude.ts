@@ -1,7 +1,9 @@
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { entrySegments, usableFileName } from './archive';
 import {
+  completeLinesLength,
   dropLines,
   errorMessage,
   exists,
@@ -68,9 +70,56 @@ interface Located {
   file: string;
 }
 
+/** One file of a conversation as it goes into a package for another machine. */
+export interface ExportItem {
+  source: string;
+  /** Name inside the package: `project/…` for what sits in the project folder, `file-history/…` for file snapshots. */
+  name: string;
+  bytes: number;
+  mtimeMs: number;
+}
+
+/** A conversation on its way in from a package. Nothing shows up in any list before `commit`. */
+export interface Incoming {
+  /** Where the packaged file of this name belongs on this machine; undefined when it has no place here. */
+  pathFor(name: string): string | undefined;
+  /** Every file has been written: makes the conversation appear. */
+  commit(): Promise<void>;
+  /** Removes what has been written so far. */
+  discard(): Promise<void>;
+}
+
+/** Longer folder names are cut to this length and get a hash appended. */
+const MAX_FOLDER_NAME = 200;
+const LEGACY_AGENT_FILE = /^agent-.+\.jsonl$/i;
+/** What the name of a transcript ends in while its import is under way. */
+const PENDING_IMPORT = '.jsonl.sweeper-import.tmp';
+
+function plainFolderName(cwd: string): string {
+  return cwd.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
 /** The name Claude Code gives the storage folder of a working directory. */
 export function projectFolderName(cwd: string): string {
-  return cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  const name = plainFolderName(cwd);
+  if (name.length <= MAX_FOLDER_NAME) {
+    return name;
+  }
+  let hash = 0;
+  for (let index = 0; index < cwd.length; index++) {
+    hash = ((hash << 5) - hash + cwd.charCodeAt(index)) | 0;
+  }
+  return `${name.slice(0, MAX_FOLDER_NAME)}-${Math.abs(hash).toString(36)}`;
+}
+
+/**
+ * Whether `folder` is the storage folder of a working directory. The hash at the end of
+ * a long name differs between Claude Code builds, so only the part before it is compared.
+ */
+export function isProjectFolderOf(folder: string, cwd: string, ignoreCase: boolean): boolean {
+  const name = ignoreCase ? folder.toLowerCase() : folder;
+  const plain = ignoreCase ? plainFolderName(cwd).toLowerCase() : plainFolderName(cwd);
+  return plain.length <= MAX_FOLDER_NAME ? name === plain : name.startsWith(`${plain.slice(0, MAX_FOLDER_NAME)}-`);
 }
 
 export function defaultClaudeTempRoots(platform: NodeJS.Platform = process.platform): string[] {
@@ -122,8 +171,9 @@ export function firstPrompt(text: string): string {
   return '';
 }
 
+/** Folders a piece of transcript mentions: where it was written, and where it was moved to since. */
 function scanCwds(text: string, into: Set<string>): void {
-  for (const match of text.matchAll(/"cwd":"((?:[^"\\]|\\.)*)"/g)) {
+  for (const match of text.matchAll(/"(?:cwd|relocatedCwd)":"((?:[^"\\]|\\.)*)"/g)) {
     if (into.size >= 32) {
       return;
     }
@@ -132,6 +182,29 @@ function scanCwds(text: string, into: Set<string>): void {
     } catch {
       // not a plain JSON string, ignore
     }
+  }
+}
+
+/**
+ * The folder Claude Code takes a transcript to belong to: the last move recorded
+ * near its end, else the folder its first lines were written in.
+ */
+async function recordedCwd(file: string): Promise<string | undefined> {
+  let moved: string | undefined;
+  for (const line of (await readTail(file, TAIL_STEPS[0] as number)).toString('utf8').split('\n')) {
+    const entry = line.includes('"relocatedCwd"') ? parseJsonObject(line) : undefined;
+    if (entry?.type === 'relocated' && typeof entry.relocatedCwd === 'string') {
+      moved = entry.relocatedCwd;
+    }
+  }
+  if (moved !== undefined) {
+    return moved;
+  }
+  const first = /"cwd":"((?:[^"\\]|\\.)*)"/.exec((await readHead(file, HEAD_BYTES)).toString('utf8'));
+  try {
+    return first ? (JSON.parse(`"${first[1]}"`) as string) : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -185,7 +258,6 @@ export class ClaudeStore {
         return undefined;
       }
       const meta = await this.meta(item.file, st.size, st.mtimeMs);
-      const slugLower = item.slug.toLowerCase();
       const session: SessionInfo = {
         provider: 'claude',
         key: `${item.slug}/${item.id}`,
@@ -196,7 +268,7 @@ export class ClaudeStore {
         sizeBytes: st.size,
         transcripts: [item.file],
       };
-      const cwd = meta.cwds.find((candidate) => projectFolderName(candidate).toLowerCase() === slugLower);
+      const cwd = meta.cwds.find((candidate) => isProjectFolderOf(item.slug, candidate, true));
       if (cwd) {
         session.cwd = cwd;
       }
@@ -447,7 +519,7 @@ export class ClaudeStore {
       const full = path.join(folder, entry.name);
       if (uuidsIn(entry.name).includes(wanted)) {
         found.add(full);
-      } else if (entry.isFile() && /^agent-.+\.jsonl$/i.test(entry.name) && (await this.ownerOfLegacyAgentFile(full)) === wanted) {
+      } else if (entry.isFile() && LEGACY_AGENT_FILE.test(entry.name) && (await this.ownerOfLegacyAgentFile(full)) === wanted) {
         // Older Claude Code versions kept sub-agent transcripts next to the main one.
         found.add(full);
       }
@@ -643,7 +715,9 @@ export class ClaudeStore {
     }
     for (const slug of await this.projectFolders()) {
       for (const entry of await listDir(path.join(this.projects, slug))) {
-        if (entry.isDirectory() && isUuid(entry.name) && !live.has(norm(entry.name))) {
+        // The second kind is the transcript of an import that was interrupted and never finished.
+        const ids = entry.isDirectory() ? (isUuid(entry.name) ? [norm(entry.name)] : []) : entry.name.endsWith(PENDING_IMPORT) ? uuidsIn(entry.name) : [];
+        if (ids.length > 0 && !ids.some((id) => live.has(id))) {
           await consider(path.join(this.projects, slug, entry.name), undefined, 'claude.orphanData');
         }
       }
@@ -659,13 +733,22 @@ export class ClaudeStore {
       }));
   }
 
-  /** Ids of every conversation that still has a transcript, plus the ones a live process is registered for. */
+  /**
+   * Ids of every conversation that still has a transcript, plus the ones a live process is registered for
+   * and the ones that are being imported right now.
+   */
   private async liveIds(): Promise<Set<string>> {
     const { registered } = await this.inUse();
     const live = new Set(registered);
     for (const slug of await this.projectFolders()) {
       for (const entry of await listDir(path.join(this.projects, slug))) {
-        if (entry.name.endsWith('.jsonl')) {
+        let counts = entry.name.endsWith('.jsonl');
+        if (!counts && entry.name.endsWith(PENDING_IMPORT)) {
+          // Imported files keep the dates they had, so what tells a running import from an abandoned one is when the file got here.
+          const st = await statOrNull(path.join(this.projects, slug, entry.name));
+          counts = st !== null && this.now() - Math.max(st.birthtimeMs, st.ctimeMs) < DAY_MS;
+        }
+        if (counts) {
           for (const id of uuidsIn(entry.name)) {
             live.add(id);
           }
@@ -712,5 +795,147 @@ export class ClaudeStore {
       }
     }
     return { removed, failures };
+  }
+
+  // -------------------------------------------------- moving between machines
+
+  /**
+   * The files that make up a conversation on another machine: the transcript, everything
+   * else in its project folder that carries its id, and the snapshots of files it edited.
+   * Environment data, telemetry and temp folders describe this machine and stay behind.
+   */
+  async exportItems(session: SessionInfo): Promise<ExportItem[]> {
+    const { slug, id, file } = this.locate(session);
+    const own = new Set<string>();
+    await this.collectInProject(slug, norm(id), own);
+    const items: ExportItem[] = [];
+    for (const target of [...own].sort()) {
+      await this.collectFiles(target, `project/${path.basename(target)}`, items);
+    }
+    await this.collectFiles(path.join(this.options.home, 'file-history', id), 'file-history', items);
+    const transcript = items.find((item) => item.source === file);
+    if (!transcript) {
+      throw new Error('This conversation no longer exists');
+    }
+    if (await this.busyReason(id, file)) {
+      // Claude Code may be in the middle of writing a line, and half a line is not valid on the other side.
+      transcript.bytes = await completeLinesLength(file, transcript.bytes);
+    }
+    return items;
+  }
+
+  /** Regular files at or below `target`. Links are not followed and not packed. */
+  private async collectFiles(target: string, name: string, into: ExportItem[]): Promise<void> {
+    const st = await statOrNull(target);
+    if (st?.isFile()) {
+      into.push({ source: target, name, bytes: st.size, mtimeMs: st.mtimeMs });
+    } else if (st?.isDirectory()) {
+      for (const entry of (await listDir(target)).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+        await this.collectFiles(path.join(target, entry.name), `${name}/${entry.name}`, into);
+      }
+    }
+  }
+
+  /** The storage folder of a working folder: the one Claude Code already made for it, else the name it would give it. */
+  private async folderFor(cwd: string, loose: boolean): Promise<string> {
+    const folders = await this.projectFolders();
+    return (
+      folders.find((folder) => isProjectFolderOf(folder, cwd, false)) ??
+      (loose ? folders.find((folder) => isProjectFolderOf(folder, cwd, true)) : undefined) ??
+      projectFolderName(cwd)
+    );
+  }
+
+  /**
+   * Prepares the arrival of a conversation from a package. `cwd` is the working folder it will belong to here.
+   * Files go straight to their places, but the transcript waits under another name until `commit`.
+   * An arrival that is interrupted therefore leaves no conversation behind, only data without one,
+   * which is what the leftover clean-up looks for.
+   */
+  async receive(id: string, cwd: string): Promise<Incoming> {
+    if (!isUuid(id)) {
+      throw new Error(`Not a conversation id: ${id}`);
+    }
+    const platform = this.options.platform ?? process.platform;
+    // On Windows and macOS, paths that differ only in letter case are the same folder.
+    const loose = platform === 'win32' || platform === 'darwin';
+    // Claude Code on macOS works with composed characters in paths.
+    const folder = platform === 'darwin' ? cwd.normalize('NFC') : cwd;
+    for (const slug of await this.projectFolders()) {
+      if (await exists(path.join(this.projects, slug, `${id}.jsonl`))) {
+        throw new Error('This conversation already exists on this machine');
+      }
+    }
+    const project = path.join(this.projects, await this.folderFor(folder, loose));
+    const transcript = path.join(project, `${id}.jsonl`);
+    const pending = path.join(project, `${id}${PENDING_IMPORT}`);
+    const snapshots = path.join(this.options.home, 'file-history', id);
+    const wanted = norm(id);
+    const written = new Set<string>();
+
+    return {
+      pathFor: (name) => {
+        const [area, ...segments] = entrySegments(name);
+        const first = segments[0];
+        if (first === undefined) {
+          return undefined;
+        }
+        const unusable = segments.find((segment) => !usableFileName(segment, platform));
+        if (unusable !== undefined) {
+          throw new Error(`A file in the package has a name this system does not allow: ${unusable}`);
+        }
+        let target: string | undefined;
+        if (area === 'project' && segments.length === 1 && norm(first) === `${wanted}.jsonl`) {
+          target = pending;
+        } else if (area === 'project' && (uuidsIn(first).includes(wanted) || (segments.length === 1 && LEGACY_AGENT_FILE.test(first)))) {
+          // The same rule that decides what is deleted with a conversation: nothing else gets into a project folder.
+          target = path.join(project, ...segments);
+        } else if (area === 'file-history') {
+          target = path.join(snapshots, ...segments);
+        }
+        if (target !== undefined) {
+          written.add(target);
+        }
+        return target;
+      },
+
+      commit: async () => {
+        const st = await statOrNull(pending);
+        if (!st) {
+          throw new Error('The package does not contain the transcript of this conversation');
+        }
+        if (await exists(transcript)) {
+          throw new Error('This conversation already exists on this machine');
+        }
+        const recorded = await recordedCwd(pending);
+        if (recorded === undefined || !isProjectFolderOf(projectFolderName(folder), recorded, loose)) {
+          // Claude Code lists a conversation under the folder its transcript names, not the one it is stored in.
+          // This is the line it writes itself when a conversation is moved to another folder.
+          const last = await readTail(pending, 1);
+          const line = JSON.stringify({ type: 'relocated', sessionId: id, relocatedCwd: folder });
+          await fsp.appendFile(pending, `${last.length > 0 && last[0] !== 10 ? '\n' : ''}${line}\n`);
+          // The conversation keeps its place in lists ordered by last use.
+          await fsp.utimes(pending, st.atime, st.mtime);
+        }
+        await fsp.rename(pending, transcript);
+        written.clear();
+      },
+
+      discard: async () => {
+        const stops = new Set([this.projects, path.dirname(snapshots)]);
+        const folders = new Set<string>();
+        for (const file of written) {
+          await fsp.rm(file, { force: true }).catch(() => undefined);
+          for (let dir = path.dirname(file); !stops.has(dir) && dir !== path.dirname(dir); dir = path.dirname(dir)) {
+            folders.add(dir);
+          }
+        }
+        // Folders that were only there for those files. `rmdir` refuses anything that is not empty.
+        for (const dir of [...folders].sort((a, b) => b.length - a.length)) {
+          await fsp.rmdir(dir).catch(() => undefined);
+        }
+        written.clear();
+      },
+    };
   }
 }

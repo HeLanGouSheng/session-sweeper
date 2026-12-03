@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Claude Code conversations can be moved to another machine: **Export Conversation…** packs one or several into a file, **Import Conversations…** unpacks it, into the folder the conversation had or into another one. A conversation that is already there can be replaced.
+- A conversation that was moved to another folder, by importing or with Claude Code's own `/cd`, is listed under its new folder.
+- Conversations kept under a path of more than 200 characters are listed with their folder.
+- Fixed: in recent VS Code versions a search without matches left the panel empty instead of saying that nothing matched.
+
 ## 0.1.0
 
 First release.

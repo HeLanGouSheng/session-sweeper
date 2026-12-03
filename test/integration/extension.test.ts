@@ -15,7 +15,7 @@ const DAY = 86_400_000;
 const uuid = (n: number): string => `${String(n).padStart(8, '0')}-1111-4222-8333-444444444444`;
 const CWD = 'D:\\demo\\alpha';
 const SLUG = CWD.replace(/[^a-zA-Z0-9]/g, '-');
-const [A, B, C, GONE] = [uuid(1), uuid(2), uuid(3), uuid(9)];
+const [A, B, C, D, GONE] = [uuid(1), uuid(2), uuid(3), uuid(4), uuid(9)];
 const [P, G1, G2] = [uuid(11), uuid(12), uuid(13)];
 
 function write(file: string, content: string): string {
@@ -211,5 +211,35 @@ suite('Session Sweeper in VS Code', () => {
     assert.deepStrictEqual(result, { removed: 1, failures: [] });
     assert.ok(!fs.existsSync(path.join(tempRoot, 'project', GONE)));
     assert.deepStrictEqual(api.leftovers(), []);
+  });
+
+  test('carries a Claude Code conversation in a package: exported, then imported into another folder in place of the old copy', async () => {
+    claudeSession(D, 'Pack my things', 'All packed.', { type: 'ai-title', aiTitle: 'Moving day' }, 2 * DAY);
+    write(path.join(claudeHome, 'projects', SLUG, D, 'tool-results', 'out.txt'), 'output');
+    write(path.join(claudeHome, 'file-history', D, 'abc@v1'), 'old content');
+    await api.refresh();
+    const before = path.join(claudeHome, 'projects', SLUG, `${D}.jsonl`);
+    const original = fs.readFileSync(before, 'utf8');
+
+    const file = path.join(root, 'moving-day.tgz');
+    const packed = await api.exportSessions([`claude:${SLUG}/${D}`], file);
+    assert.deepStrictEqual(
+      packed.conversations.map((conversation) => [conversation.title, conversation.cwd, conversation.files]),
+      [['Moving day', CWD, 3]],
+    );
+    assert.strictEqual(fs.readFileSync(before, 'utf8'), original, 'exporting changes nothing');
+
+    const target = 'E:\\demo\\beta';
+    const folder = path.join(claudeHome, 'projects', target.replace(/[^a-zA-Z0-9]/g, '-'));
+    const [outcome] = await api.importPackage(file, target, 'permanent');
+    assert.strictEqual(outcome?.status, 'imported', JSON.stringify(outcome));
+    assert.ok(!fs.existsSync(before), 'the copy that was here made room');
+    // Claude Code is told about the new folder the way it tells itself.
+    assert.strictEqual(fs.readFileSync(path.join(folder, `${D}.jsonl`), 'utf8'), `${original}${JSON.stringify({ type: 'relocated', sessionId: D, relocatedCwd: target })}
+`);
+    assert.strictEqual(fs.readFileSync(path.join(folder, D, 'tool-results', 'out.txt'), 'utf8'), 'output');
+    assert.strictEqual(fs.readFileSync(path.join(claudeHome, 'file-history', D, 'abc@v1'), 'utf8'), 'old content');
+    const row = api.sessions().find((session) => session.id === D);
+    assert.deepStrictEqual([row?.title, row?.cwd, row?.busy], ['Moving day', target, undefined]);
   });
 });

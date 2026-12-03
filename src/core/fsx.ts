@@ -106,6 +106,29 @@ export async function readFirstLine(file: string, maxBytes = 8 * 1024 * 1024): P
   }
 }
 
+/**
+ * How much of the first `size` bytes of a file consists of complete lines: the length
+ * up to and including the last line break. A line that is still being written is left out.
+ */
+export async function completeLinesLength(file: string, size: number): Promise<number> {
+  const handle = await fsp.open(file, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (let end = size; end > 0; ) {
+      const start = Math.max(0, end - chunk.length);
+      const { bytesRead } = await handle.read(chunk, 0, end - start, start);
+      const lineBreak = chunk.subarray(0, bytesRead).lastIndexOf(10);
+      if (lineBreak >= 0) {
+        return start + lineBreak + 1;
+      }
+      end = start;
+    }
+    return 0;
+  } finally {
+    await handle.close();
+  }
+}
+
 export interface TreeStats {
   isDir: boolean;
   bytes: number;

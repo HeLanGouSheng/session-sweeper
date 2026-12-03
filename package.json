@@ -2,7 +2,7 @@
   "name": "session-sweeper",
   "displayName": "Session Sweeper for Claude Code & Codex",
   "description": "%description%",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "YW",
   "license": "MIT",
   "engines": {
@@ -20,7 +20,9 @@
     "history",
     "delete",
     "cleanup",
-    "privacy"
+    "privacy",
+    "export",
+    "migrate"
   ],
   "icon": "media/icon.png",
   "galleryBanner": {
@@ -136,6 +138,18 @@
         "icon": "$(clear-all)"
       },
       {
+        "command": "sessionSweeper.export",
+        "title": "%cmd.export%",
+        "category": "Session Sweeper",
+        "icon": "$(export)"
+      },
+      {
+        "command": "sessionSweeper.import",
+        "title": "%cmd.import%",
+        "category": "Session Sweeper",
+        "icon": "$(desktop-download)"
+      },
+      {
         "command": "sessionSweeper.groupByFolder",
         "title": "%cmd.groupByFolder%",
         "category": "Session Sweeper"
@@ -234,9 +248,14 @@
           "group": "1_view@2"
         },
         {
-          "command": "sessionSweeper.cleanLeftovers",
+          "command": "sessionSweeper.import",
           "when": "view == sessionSweeper.sessions",
           "group": "2_actions@1"
+        },
+        {
+          "command": "sessionSweeper.cleanLeftovers",
+          "when": "view == sessionSweeper.sessions",
+          "group": "2_actions@2"
         },
         {
           "command": "sessionSweeper.showLog",
@@ -338,6 +357,11 @@
           "command": "sessionSweeper.copyId",
           "when": "view == sessionSweeper.sessions && viewItem =~ /^session\\./",
           "group": "1_open@3"
+        },
+        {
+          "command": "sessionSweeper.export",
+          "when": "view == sessionSweeper.sessions && viewItem =~ /^session\\.claude\\./",
+          "group": "1_transfer@1"
         },
         {
           "command": "sessionSweeper.delete",

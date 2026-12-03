@@ -1,9 +1,13 @@
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
+import { projectFolderName } from '../core/claude';
 import { CODEX_DELETE_UNSUPPORTED, CODEX_NOT_FOUND } from '../core/codex';
 import { formatBytes, relativeTime } from '../core/format';
-import { errorMessage } from '../core/fsx';
-import { CancelledError, type DeletionOutcome, type DeletionPlan, type LeftoverGroup, type SessionInfo } from '../core/types';
-import { type Controller, uid } from './controller';
+import { errorMessage, isDirectory, norm } from '../core/fsx';
+import { type ExportResult, type ImportOutcome, type Manifest, PACKAGE_EXTENSION, PackageError, type PackedConversation } from '../core/transfer';
+import { CancelledError, type DeletionOutcome, type DeletionPlan, type LeftoverGroup, type ProviderId, type SessionInfo } from '../core/types';
+import { type Controller, type ImportItem, uid } from './controller';
 import { previewUri } from './preview';
 import { type DeleteMode, updateSetting } from './settings';
 import { type Node, PROVIDER_NAMES, busyText, conversationCount, folderName, leftoverDescription, leftoverLabel } from './tree';
@@ -60,11 +64,18 @@ function sessionsIn(controller: Controller, nodes: readonly Node[]): SessionInfo
   return [...found.values()];
 }
 
-async function pickSessions(controller: Controller): Promise<SessionInfo[]> {
+interface PickTexts {
+  title: string;
+  placeHolder: string;
+  /** Said when there is nothing to pick from. */
+  none: string;
+}
+
+async function pickSessions(controller: Controller, texts: PickTexts, providers: readonly ProviderId[] = ['claude', 'codex']): Promise<SessionInfo[]> {
   await ensureLoaded(controller);
-  const all = [...controller.visible('claude'), ...controller.visible('codex')].sort((a, b) => b.modifiedAt - a.modifiedAt);
+  const all = providers.flatMap((provider) => controller.visible(provider)).sort((a, b) => b.modifiedAt - a.modifiedAt);
   if (all.length === 0) {
-    void vscode.window.showInformationMessage(vscode.l10n.t('There are no conversations to delete.'));
+    void vscode.window.showInformationMessage(texts.none);
     return [];
   }
   const items = all.map((session) => ({
@@ -76,8 +87,8 @@ async function pickSessions(controller: Controller): Promise<SessionInfo[]> {
   const picked = await vscode.window.showQuickPick(items, {
     canPickMany: true,
     matchOnDescription: true,
-    title: vscode.l10n.t('Delete conversations'),
-    placeHolder: vscode.l10n.t('Select the conversations to delete'),
+    title: texts.title,
+    placeHolder: texts.placeHolder,
   });
   return picked?.map((item) => item.session) ?? [];
 }
@@ -228,7 +239,13 @@ async function runDeletion(context: CommandContext, sessions: SessionInfo[], mod
 async function deleteCommand(context: CommandContext, forcePermanent: boolean, node?: Node, nodes?: readonly Node[]): Promise<void> {
   const { controller, view } = context;
   const chosen = targetNodes(view, node, nodes);
-  const sessions = chosen.length ? sessionsIn(controller, chosen) : await pickSessions(controller);
+  const sessions = chosen.length
+    ? sessionsIn(controller, chosen)
+    : await pickSessions(controller, {
+        title: vscode.l10n.t('Delete conversations'),
+        placeHolder: vscode.l10n.t('Select the conversations to delete'),
+        none: vscode.l10n.t('There are no conversations to delete.'),
+      });
   if (sessions.length === 0) {
     return;
   }
@@ -301,6 +318,342 @@ async function cleanLeftoversCommand(context: CommandContext, node?: Node): Prom
   );
   if (picked === showLog) {
     context.log.show();
+  }
+}
+
+// ---------------------------------------------------- moving between machines
+
+function packageFilters(): Record<string, string[]> {
+  return { [vscode.l10n.t('Session Sweeper package')]: [PACKAGE_EXTENSION] };
+}
+
+/** A file name for a package, made from what goes into it. */
+function packageName(sessions: SessionInfo[]): string {
+  const only = sessions.length === 1 ? sessions[0] : undefined;
+  if (!only) {
+    const today = new Date();
+    const date = [today.getFullYear(), today.getMonth() + 1, today.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
+    return `claude-conversations-${date}.${PACKAGE_EXTENSION}`;
+  }
+  const title = only.title
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40)
+    .replace(/[. ]+$/, '');
+  return `${title || 'conversation'}-${only.id.slice(0, 8)}.${PACKAGE_EXTENSION}`;
+}
+
+async function exportCommand(context: CommandContext, node?: Node, nodes?: readonly Node[]): Promise<void> {
+  const { controller, view } = context;
+  const chosen = targetNodes(view, node, nodes);
+  const sessions = chosen.length
+    ? sessionsIn(controller, chosen)
+    : await pickSessions(
+        controller,
+        {
+          title: vscode.l10n.t('Export conversations'),
+          placeHolder: vscode.l10n.t('Select the conversations to export'),
+          none: vscode.l10n.t('There are no Claude Code conversations to export.'),
+        },
+        ['claude'],
+      );
+  if (sessions.length === 0) {
+    return;
+  }
+  const claude = sessions.filter((session) => session.provider === 'claude');
+  const leftOut = sessions.length - claude.length;
+  if (claude.length === 0) {
+    void vscode.window.showInformationMessage(
+      vscode.l10n.t('Only Claude Code conversations can be exported. Codex keeps part of every conversation in its own databases, which only Codex should write to.'),
+    );
+    return;
+  }
+  const downloads = path.join(os.homedir(), 'Downloads');
+  const target = await vscode.window.showSaveDialog({
+    title: vscode.l10n.t('Export conversations'),
+    saveLabel: vscode.l10n.t('Export'),
+    filters: packageFilters(),
+    defaultUri: vscode.Uri.file(path.join((await isDirectory(downloads)) ? downloads : os.homedir(), packageName(claude))),
+  });
+  if (!target) {
+    return;
+  }
+  let result: ExportResult;
+  try {
+    result = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Exporting conversations…'), cancellable: true },
+      (progress, token) => controller.exportSessions(claude, target.fsPath, (message) => progress.report({ message }), token),
+    );
+  } catch (error) {
+    if (!(error instanceof CancelledError)) {
+      context.log.error(`Export to ${target.fsPath} failed: ${errorMessage(error)}`);
+      void vscode.window.showErrorMessage(vscode.l10n.t('The export failed: {0}', errorMessage(error)));
+    }
+    return;
+  }
+  const packed = result.conversations;
+  const size = formatBytes(result.packageBytes);
+  const inUse = packed.filter((conversation) => conversation.inUse).length;
+  const parts = [
+    packed.length === 1
+      ? vscode.l10n.t('Exported "{0}" ({1}).', (packed[0] as PackedConversation).title || vscode.l10n.t('(untitled)'), size)
+      : vscode.l10n.t('Exported {0} ({1}).', conversationCount(packed.length), size),
+  ];
+  if (inUse > 0) {
+    parts.push(
+      packed.length === 1
+        ? vscode.l10n.t('It is in use: what is said from now on is not in the package.')
+        : vscode.l10n.t('{0} of them are in use: what is said in those from now on is not in the package.', inUse),
+    );
+  }
+  if (leftOut > 0) {
+    parts.push(vscode.l10n.t('{0} Codex conversation(s) were left out: only Claude Code conversations can be exported.', leftOut));
+  }
+  parts.push(vscode.l10n.t('The package is not encrypted. Keep it as private as the conversations themselves.'));
+  const show = vscode.l10n.t('Show Package');
+  if ((await vscode.window.showInformationMessage(parts.join(' '), show)) === show) {
+    await vscode.commands.executeCommand('revealFileInOS', target);
+  }
+}
+
+function packageTrouble(error: unknown): string {
+  if (error instanceof PackageError) {
+    return error.reason === 'version'
+      ? vscode.l10n.t('This package was made by a newer version of Session Sweeper. Update the extension, then import it again.')
+      : vscode.l10n.t('This file is not a Session Sweeper package, or it is damaged.');
+  }
+  return vscode.l10n.t('The package could not be read: {0}', errorMessage(error));
+}
+
+/** Whether a folder recorded on another machine is written the way this system writes paths. */
+function isNativePath(folder: string): boolean {
+  return process.platform === 'win32' ? /^[a-zA-Z]:[\\/]/.test(folder) || folder.startsWith('\\\\') : folder.startsWith('/');
+}
+
+/** Claude Code keeps the conversations of two paths together when they give the same storage folder name. */
+function sameFolder(a: string, b: string): boolean {
+  return projectFolderName(a).toLowerCase() === projectFolderName(b).toLowerCase();
+}
+
+/** Lets the user say which folder on this machine conversations from `source` belong to. */
+async function askFolder(group: PackedConversation[], source: string | undefined): Promise<string | undefined> {
+  const items: (vscode.QuickPickItem & { folder?: string })[] = [];
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    if (await isDirectory(folder.uri.fsPath)) {
+      items.push({ label: `$(folder) ${folder.name}`, description: folder.uri.fsPath, folder: folder.uri.fsPath });
+    }
+  }
+  items.push({ label: `$(folder-opened) ${vscode.l10n.t('Choose a Folder…')}` });
+  const picked = await vscode.window.showQuickPick(items, {
+    title:
+      group.length === 1
+        ? vscode.l10n.t('Import "{0}"', (group[0] as PackedConversation).title || vscode.l10n.t('(untitled)'))
+        : vscode.l10n.t('Import {0}', conversationCount(group.length)),
+    placeHolder: source
+      ? vscode.l10n.t('Which folder on this machine does it belong to? On the other machine it was {0}', source)
+      : vscode.l10n.t('Which folder on this machine does it belong to?'),
+    ignoreFocusOut: true,
+  });
+  if (!picked) {
+    return undefined;
+  }
+  if (picked.folder !== undefined) {
+    return picked.folder;
+  }
+  const chosen = await vscode.window.showOpenDialog({
+    title: vscode.l10n.t('Folder to import into'),
+    openLabel: vscode.l10n.t('Import Here'),
+    canSelectFiles: false,
+    canSelectFolders: true,
+    canSelectMany: false,
+  });
+  return chosen?.[0]?.fsPath;
+}
+
+/**
+ * Decides which working folder each conversation gets on this machine: the one a copy of it is in already,
+ * else the folder it had on the other machine when that exists here too, else the one the user picks.
+ * Undefined when the user backs out.
+ */
+async function chooseFolders(conversations: PackedConversation[], copies: (id: string) => SessionInfo[]): Promise<Map<string, string> | undefined> {
+  const folders = new Map<string, string>();
+  const toAsk = new Map<string, PackedConversation[]>();
+  for (const conversation of conversations) {
+    const here = copies(conversation.id).find((row) => row.cwd !== undefined)?.cwd;
+    if (here !== undefined) {
+      folders.set(conversation.id, here);
+    } else if (conversation.cwd !== undefined && isNativePath(conversation.cwd) && (await isDirectory(conversation.cwd))) {
+      folders.set(conversation.id, conversation.cwd);
+    } else {
+      const source = conversation.cwd ?? '';
+      toAsk.set(source, [...(toAsk.get(source) ?? []), conversation]);
+    }
+  }
+  for (const [source, group] of toAsk) {
+    const folder = await askFolder(group, source || undefined);
+    if (folder === undefined) {
+      return undefined;
+    }
+    for (const conversation of group) {
+      folders.set(conversation.id, folder);
+    }
+  }
+  return folders;
+}
+
+/** Asks before anything is imported. Returns what to import, or undefined when the user backed out. */
+async function confirmImport(fresh: ImportItem[], known: ImportItem[], open: number, mode: DeleteMode): Promise<ImportItem[] | undefined> {
+  const all = [...fresh, ...known];
+  const single = all.length === 1 ? all[0] : undefined;
+  const lines: string[] = [];
+  if (single) {
+    lines.push(vscode.l10n.t('It will be in the Claude Code history of {0}.', single.cwd));
+  } else {
+    const perFolder = new Map<string, number>();
+    for (const item of all) {
+      perFolder.set(item.cwd, (perFolder.get(item.cwd) ?? 0) + 1);
+    }
+    lines.push([vscode.l10n.t('They will be in the Claude Code history of:'), ...[...perFolder].map(([folder, count]) => `${folder} (${count})`)].join('\n'));
+  }
+  const moved = all.filter((item) => item.conversation.cwd !== undefined && !sameFolder(item.conversation.cwd, item.cwd));
+  if (single && moved.length) {
+    lines.push(
+      vscode.l10n.t('On the other machine it was in {0}. File paths mentioned in the conversation still point there.', single.conversation.cwd ?? ''),
+    );
+  } else if (moved.length) {
+    lines.push(
+      vscode.l10n.t('{0} of them were in a different folder on the other machine. File paths mentioned in a conversation still point to where it was.', moved.length),
+    );
+  }
+  const importNew = vscode.l10n.t('Import');
+  if (known.length) {
+    const when = (time: number): string => new Date(time).toLocaleString(vscode.env.language);
+    if (single) {
+      const local = Math.max(...single.replace.map((row) => row.modifiedAt));
+      lines.push(
+        vscode.l10n.t('It is already on this machine, last used {0}. The one in the package was last used {1}.', when(local), when(single.conversation.modifiedAt)),
+      );
+    } else if (fresh.length) {
+      lines.push(vscode.l10n.t('{0} of them are already on this machine. "{1}" leaves those as they are.', known.length, importNew));
+    } else {
+      lines.push(vscode.l10n.t('All of them are already on this machine.'));
+    }
+    lines.push(
+      mode === 'trash'
+        ? vscode.l10n.t('Replacing moves what is on this machine to the {0} first.', binName())
+        : vscode.l10n.t('Replacing permanently deletes what is on this machine first.'),
+    );
+  }
+  if (open > 0) {
+    lines.push(vscode.l10n.t('{0} conversation(s) in the package are open on this machine right now and will be skipped.', open));
+  }
+  const replaceAll = fresh.length ? vscode.l10n.t('Import and Replace') : vscode.l10n.t('Replace');
+  const buttons = [...(fresh.length ? [importNew] : []), ...(known.length ? [replaceAll] : [])];
+  const message = single
+    ? vscode.l10n.t('Import "{0}"?', single.conversation.title || vscode.l10n.t('(untitled)'))
+    : vscode.l10n.t('Import {0}?', conversationCount(all.length));
+  const options = { modal: true, detail: lines.join('\n\n') };
+  // Replacing removes something, so that question comes as a warning, like the one before deleting.
+  const choice = known.length
+    ? await vscode.window.showWarningMessage(message, options, ...buttons)
+    : await vscode.window.showInformationMessage(message, options, ...buttons);
+  if (!choice) {
+    return undefined;
+  }
+  return choice === replaceAll ? all : fresh;
+}
+
+async function reportImport(context: CommandContext, outcomes: ImportOutcome[]): Promise<void> {
+  const titled = (outcome: ImportOutcome): string => outcome.conversation.title || vscode.l10n.t('(untitled)');
+  const imported = outcomes.filter((outcome) => outcome.status === 'imported');
+  const failed = outcomes.filter((outcome) => outcome.status === 'failed');
+  const parts: string[] = [];
+  if (imported.length === 1) {
+    parts.push(vscode.l10n.t('Imported "{0}".', titled(imported[0] as ImportOutcome)));
+  } else if (imported.length > 1) {
+    parts.push(vscode.l10n.t('Imported {0}.', conversationCount(imported.length)));
+  }
+  if (failed.length === 1) {
+    const only = failed[0] as ImportOutcome;
+    parts.push(vscode.l10n.t('"{0}" could not be imported: {1}', titled(only), only.message ?? vscode.l10n.t('no details given')));
+  } else if (failed.length > 1) {
+    parts.push(vscode.l10n.t('{0} could not be imported.', conversationCount(failed.length)));
+  }
+  if (imported.length) {
+    parts.push(vscode.l10n.t('Claude Code reads its history when it starts. If the import does not show there yet, reload the window.'));
+  }
+  if (failed.length === 0) {
+    void vscode.window.showInformationMessage(parts.join(' '));
+    return;
+  }
+  const showLog = vscode.l10n.t('Show Log');
+  if ((await vscode.window.showWarningMessage(parts.join(' '), showLog)) === showLog) {
+    context.log.show();
+  }
+}
+
+async function importCommand(context: CommandContext): Promise<void> {
+  const { controller } = context;
+  const picked = await vscode.window.showOpenDialog({
+    title: vscode.l10n.t('Import conversations'),
+    openLabel: vscode.l10n.t('Import'),
+    filters: packageFilters(),
+    canSelectMany: false,
+  });
+  const file = picked?.[0]?.fsPath;
+  if (file === undefined) {
+    return;
+  }
+  let manifest: Manifest;
+  try {
+    manifest = await controller.readPackage(file);
+  } catch (error) {
+    context.log.error(`Reading ${file} failed: ${errorMessage(error)}`);
+    void vscode.window.showErrorMessage(packageTrouble(error));
+    return;
+  }
+  if (manifest.conversations.length === 0) {
+    void vscode.window.showInformationMessage(vscode.l10n.t('This package contains no conversations.'));
+    return;
+  }
+  // What is on this machine right now decides what is new and what would be replaced.
+  await inView(() => controller.refresh());
+  const copies = (id: string): SessionInfo[] => controller.state.claude.sessions.filter((session) => norm(session.id) === norm(id));
+  const open = manifest.conversations.filter((conversation) => copies(conversation.id).some((row) => row.busy));
+  const importable = manifest.conversations.filter((conversation) => !open.includes(conversation));
+  if (importable.length === 0) {
+    void vscode.window.showInformationMessage(
+      vscode.l10n.t('Every conversation in this package is open on this machine right now. Close them here, refresh, then import again.'),
+    );
+    return;
+  }
+  const folders = await chooseFolders(importable, copies);
+  if (!folders) {
+    return;
+  }
+  const items = importable.map((conversation): ImportItem => ({ conversation, cwd: folders.get(conversation.id) as string, replace: copies(conversation.id) }));
+  const mode = controller.settings.deleteMode;
+  const chosen = await confirmImport(
+    items.filter((item) => item.replace.length === 0),
+    items.filter((item) => item.replace.length > 0),
+    open.length,
+    mode,
+  );
+  if (!chosen || chosen.length === 0) {
+    return;
+  }
+  try {
+    const outcomes = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Importing conversations…'), cancellable: true },
+      (progress, token) => controller.importPackage(file, chosen, mode, (message) => progress.report({ message }), token),
+    );
+    await reportImport(context, outcomes);
+  } catch (error) {
+    if (!(error instanceof CancelledError)) {
+      context.log.error(`Import from ${file} failed: ${errorMessage(error)}`);
+      void vscode.window.showErrorMessage(error instanceof PackageError ? packageTrouble(error) : vscode.l10n.t('The import failed: {0}', errorMessage(error)));
+    }
   }
 }
 
@@ -391,6 +744,8 @@ export function registerCommands(context: CommandContext): vscode.Disposable[] {
       }
     }),
     register('cleanLeftovers', (node?: Node) => cleanLeftoversCommand(context, node)),
+    register('export', (node?: Node, nodes?: readonly Node[]) => exportCommand(context, node, nodes)),
+    register('import', () => importCommand(context)),
     register('groupByFolder', () => updateSetting('groupBy', 'folder')),
     register('groupByNone', () => updateSetting('groupBy', 'none')),
     register('sortByModified', () => updateSetting('sortBy', 'modified')),
