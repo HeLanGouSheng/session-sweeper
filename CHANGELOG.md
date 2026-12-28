@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+- Folder groups now show total disk size and follow the active sort order.
+- Added **Oldest First** sorting and **Current Workspace Only** filtering.
+- Added folder context menu actions (**Delete Folder Conversations…**, **Export Folder Conversations…**).
+- Added **Sweep by Rule…** wizard (older than 30/90 days, deleted project folders, archived Codex conversations, small conversations < 4 KB).
+- Added **Move to Another Folder…** to relocate local Claude Code conversations cleanly.
+- Added **Copy Resume Command**, **Export as Markdown…**, and selective import for multi-conversation packages.
+- Search preview now highlights matching messages from the middle of long conversations.
+- Notifications after importing or relocating now include a **Reload Window** button, and recently active sessions automatically unlock once idle.
+- Performance and correctness fixes: parallelized Codex listing, exact JSON matching when cleaning Codex `history.jsonl` and verifying `session_index.jsonl`, and complete cache invalidation on deletion/relocation.
+
 ## 0.2.0
 
 - Claude Code conversations can be moved to another machine: **Export Conversation…** packs one or several into a file, **Import Conversations…** unpacks it, into the folder the conversation had or into another one. A conversation that is already there can be replaced.

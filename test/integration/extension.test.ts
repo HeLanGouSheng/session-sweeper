@@ -242,4 +242,17 @@ suite('Session Sweeper in VS Code', () => {
     const row = api.sessions().find((session) => session.id === D);
     assert.deepStrictEqual([row?.title, row?.cwd, row?.busy], ['Moving day', target, undefined]);
   });
+
+  test('relocates a Claude Code conversation locally and toggles workspace filtering', async () => {
+    const moved = 'E:\\demo\\relocated';
+    const [outcome] = await api.relocateSessions([`claude:${'E:\\demo\\beta'.replace(/[^a-zA-Z0-9]/g, '-')}/${D}`], moved);
+    assert.strictEqual(outcome?.status, 'relocated', JSON.stringify(outcome));
+    const row = api.sessions().find((session) => session.id === D);
+    assert.strictEqual(row?.cwd, moved);
+
+    api.setWorkspaceOnly(true);
+    assert.ok(Array.isArray(api.visibleTitles()));
+    api.setWorkspaceOnly(false);
+    assert.ok(api.visibleTitles().includes('Moving day'));
+  });
 });

@@ -57,6 +57,14 @@ describe('listing', () => {
     expect(second).toMatchObject({ title: 'Summarise the week', helperCount: 1, archived: true });
   });
 
+  it('loads multiple unindexed conversations in parallel', async () => {
+    const fixture = new CodexFixture();
+    const ids = [uuid(10), uuid(11), uuid(12), uuid(13)];
+    ids.forEach((id, index) => fixture.thread({ id, prompt: `Parallel prompt ${index}` }));
+    const list = await open(fixture).list();
+    expect(list.map((session) => session.title).sort()).toEqual(ids.map((_, index) => `Parallel prompt ${index}`).sort());
+  });
+
   it('marks a conversation as in use when Codex holds a lock on it or on one of its helpers', async () => {
     const fixture = populated();
     fixture.lock(G2);
@@ -101,6 +109,23 @@ describe('deleting', () => {
     expect(tree(fixture.home).filter((entry) => [P, G1, G2, S1, S1G].some((id) => entry.includes(id)))).toEqual([]);
     expect(fs.readFileSync(path.join(fixture.home, 'history.jsonl'), 'utf8')).toBe(`${JSON.stringify({ session_id: Q, ts: 1, text: 'about q' })}\n`);
     expect((await store.list()).map((session) => session.id)).toEqual([Q]);
+  });
+
+  it('does not drop unrelated history lines that merely mention the deleted thread id', async () => {
+    const fixture = populated();
+    fixture.history(Q, `follow up referencing ${P}`);
+    const store = open(fixture);
+    const outcome = await store.execute(await store.plan(await row(store, P)));
+    expect(outcome.status).toBe('deleted');
+    const historyLines = fs
+      .readFileSync(path.join(fixture.home, 'history.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { session_id: string; text: string });
+    expect(historyLines).toEqual([
+      { session_id: Q, ts: 1, text: 'about q' },
+      { session_id: Q, ts: 1, text: `follow up referencing ${P}` },
+    ]);
   });
 
   it('touches nothing when Codex refuses the conversation itself', async () => {

@@ -293,11 +293,8 @@ export class CodexStore {
     const threads = await this.scan();
     const names = await this.threadNames();
     const locked = await this.lockedIds();
-    const sessions: SessionInfo[] = [];
-    for (const thread of threads.values()) {
-      if (thread.helper) {
-        continue;
-      }
+    const roots = [...threads.values()].filter((thread) => !thread.helper);
+    return mapLimit(roots, 8, async (thread): Promise<SessionInfo> => {
       const helpers = this.helpersOf(threads, thread.id);
       const first = thread.files[0] as RolloutFile;
       const session: SessionInfo = {
@@ -327,9 +324,8 @@ export class CodexStore {
       if (busy) {
         session.busy = busy;
       }
-      sessions.push(session);
-    }
-    return sessions;
+      return session;
+    });
   }
 
   // ---------------------------------------------------------------- deleting
@@ -449,9 +445,14 @@ export class CodexStore {
     if (ids.length === 0) {
       return;
     }
+    const idSet = new Set(ids.map(norm));
     const history = path.join(this.options.home, 'history.jsonl');
     try {
-      await dropLines(history, (line) => ids.some((id) => line.includes(id)));
+      await dropLines(history, (line) => {
+        const entry = parseJsonObject(line);
+        const sid = asString(entry?.session_id) ?? asString(entry?.sessionId);
+        return sid !== undefined && idSet.has(norm(sid));
+      });
     } catch (error) {
       sink.failures.push({ target: history, message: errorMessage(error) });
     }
@@ -463,14 +464,16 @@ export class CodexStore {
       }
     }
     for (const [file, header] of this.headers) {
-      if (header && ids.includes(header.id)) {
+      if (header && idSet.has(header.id)) {
         this.headers.delete(file);
+        this.prompts.delete(file);
       }
     }
   }
 
   /** Verification: anything still on disk that carries one of these thread ids. */
   private async remaining(ids: string[]): Promise<string[]> {
+    const idSet = new Set(ids.map(norm));
     const left: string[] = [];
     const candidates = [
       ...(await this.rolloutFiles(path.join(this.options.home, 'sessions'), 0)),
@@ -485,9 +488,16 @@ export class CodexStore {
     }
     try {
       const index = await fsp.readFile(path.join(this.options.home, 'session_index.jsonl'), 'utf8');
-      for (const id of ids) {
-        if (index.includes(id)) {
-          left.push(`session_index.jsonl: ${id}`);
+      const seen = new Set<string>();
+      for (const line of index.split('\n')) {
+        const entry = parseJsonObject(line);
+        const lineId = asString(entry?.id);
+        if (lineId !== undefined) {
+          const normalized = norm(lineId);
+          if (idSet.has(normalized) && !seen.has(normalized)) {
+            seen.add(normalized);
+            left.push(`session_index.jsonl: ${normalized}`);
+          }
         }
       }
     } catch {

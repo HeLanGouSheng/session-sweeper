@@ -191,4 +191,26 @@ describe('preview', () => {
     ]);
     expect(preview.tail).toEqual([]);
   });
+
+  it('surfaces middle matches with 1-based indices and supports reading the full conversation', async () => {
+    const fixture = new ClaudeFixture();
+    const file = fixture.session({ slug: SLUG, id: uuid(1), cwd: CWD, prompt: 'start', reply: 'reply 1' });
+    const more: string[] = [];
+    for (let n = 2; n <= 10; n++) {
+      const marker = n === 5 ? 'special-needle-here' : `question ${n}`;
+      more.push(JSON.stringify({ type: 'user', message: { role: 'user', content: marker } }));
+      more.push(JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `answer ${n}` }] } }));
+    }
+    fs.appendFileSync(file, `${more.join('\n')}\n`);
+    const session = await claudeRow(fixture);
+    const matched = await readPreview(session, { keep: 2, matchQuery: 'NEEDLE' });
+    expect(matched.total).toBe(20);
+    expect(matched.head).toHaveLength(2);
+    expect(matched.tail).toHaveLength(2);
+    expect(matched.middleMatches).toEqual([{ index: 9, message: { role: 'user', text: 'special-needle-here', tools: [] } }]);
+    const full = await readPreview(session, { keep: Infinity, maxCharsPerMessage: Infinity });
+    expect(full.head).toHaveLength(20);
+    expect(full.tail).toEqual([]);
+    expect(full.middleMatches).toBeUndefined();
+  });
 });

@@ -382,3 +382,67 @@ describe('leftovers', () => {
     expect(fs.existsSync(path.join(dir, 'scratchpad', 'late.txt'))).toBe(true);
   });
 });
+
+describe('relocating', () => {
+  const TARGET_CWD = 'E:\\work\\moved';
+  const TARGET_SLUG = projectFolderName(TARGET_CWD);
+
+  it('moves transcript, data folder and legacy agent files, preserves mtime and cleans source index', async () => {
+    const fixture = new ClaudeFixture();
+    const transcript = fixture.session({ slug: SLUG, id: A, cwd: CWD, aiTitle: 'Move me' });
+    fixture.extras(SLUG, A);
+    fixture.memory(SLUG);
+    const legacy = write(path.join(fixture.home, 'projects', SLUG, 'agent-legacy.jsonl'), `{"sessionId":"${A}","isSidechain":true}\n`);
+    write(
+      path.join(fixture.home, 'projects', SLUG, 'sessions-index.json'),
+      JSON.stringify({ version: 1, entries: [{ sessionId: A, firstPrompt: 'a' }, { sessionId: B, firstPrompt: 'b' }] }),
+    );
+    const beforeMtime = Math.floor(fs.statSync(transcript).mtimeMs / 1000);
+    const store = open(fixture);
+    const outcome = await store.relocate(await row(store, A), TARGET_CWD);
+    expect(outcome).toMatchObject({ status: 'relocated', cwd: TARGET_CWD });
+    const dest = fixture.transcriptPath(TARGET_SLUG, A);
+    expect(fs.existsSync(transcript)).toBe(false);
+    expect(fs.existsSync(legacy)).toBe(false);
+    expect(fs.existsSync(dest)).toBe(true);
+    expect(fs.existsSync(path.join(fixture.home, 'projects', TARGET_SLUG, A, 'subagents', 'agent-abc.jsonl'))).toBe(true);
+    expect(fs.existsSync(path.join(fixture.home, 'projects', TARGET_SLUG, 'agent-legacy.jsonl'))).toBe(true);
+    expect(fs.existsSync(path.join(fixture.home, 'file-history', A, 'deadbeef@v1'))).toBe(true);
+    expect(fs.existsSync(path.join(fixture.home, 'projects', SLUG, 'memory', 'MEMORY.md'))).toBe(true);
+    expect(Math.floor(fs.statSync(dest).mtimeMs / 1000)).toBe(beforeMtime);
+    const lastLine = JSON.parse(fs.readFileSync(dest, 'utf8').trimEnd().split('\n').at(-1) as string) as Record<string, unknown>;
+    expect(lastLine).toEqual({ type: 'relocated', sessionId: A, relocatedCwd: TARGET_CWD });
+    const index = JSON.parse(fs.readFileSync(path.join(fixture.home, 'projects', SLUG, 'sessions-index.json'), 'utf8')) as {
+      entries: { sessionId: string }[];
+    };
+    expect(index.entries.map((entry) => entry.sessionId)).toEqual([B]);
+    expect((await row(store, A, TARGET_SLUG)).cwd).toBe(TARGET_CWD);
+  });
+
+  it('returns unchanged when already in target folder', async () => {
+    const fixture = new ClaudeFixture();
+    fixture.session({ slug: SLUG, id: A, cwd: CWD });
+    const store = open(fixture);
+    expect(await store.relocate(await row(store, A), CWD)).toMatchObject({ status: 'unchanged', cwd: CWD });
+  });
+
+  it('refuses to relocate while in use', async () => {
+    const fixture = new ClaudeFixture();
+    fixture.session({ slug: SLUG, id: A, cwd: CWD });
+    fixture.register(100, A);
+    const store = open(fixture, { alive: [100], processes: { 100: 'claude.exe' } });
+    expect(await store.relocate(await row(store, A), TARGET_CWD)).toMatchObject({ status: 'busy', busy: 'process' });
+    expect(fs.existsSync(fixture.transcriptPath(SLUG, A))).toBe(true);
+  });
+
+  it('fails cleanly when the conversation already exists in the destination folder', async () => {
+    const fixture = new ClaudeFixture();
+    fixture.session({ slug: SLUG, id: A, cwd: CWD, reply: 'source' });
+    fixture.session({ slug: TARGET_SLUG, id: A, cwd: TARGET_CWD, reply: 'dest' });
+    const store = open(fixture);
+    const outcome = await store.relocate(await row(store, A, SLUG), TARGET_CWD);
+    expect(outcome.status).toBe('failed');
+    expect(fs.existsSync(fixture.transcriptPath(SLUG, A))).toBe(true);
+    expect(fs.readFileSync(fixture.transcriptPath(TARGET_SLUG, A), 'utf8')).toContain('dest');
+  });
+});

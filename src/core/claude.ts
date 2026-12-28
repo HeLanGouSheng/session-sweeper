@@ -31,6 +31,7 @@ import type {
   LeftoverGroup,
   LeftoverKind,
   PlanItem,
+  RelocateOutcome,
   Remover,
   SessionInfo,
 } from './types';
@@ -607,6 +608,7 @@ export class ClaudeStore {
       );
     }
     this.metaCache.delete(file);
+    this.dataSizes.delete(file.slice(0, -'.jsonl'.length));
     outcome.leftovers = await this.artifactPaths(slug, id);
     if (outcome.leftovers.length || outcome.failures.length) {
       outcome.status = outcome.removed > 0 ? 'partial' : 'failed';
@@ -795,6 +797,72 @@ export class ClaudeStore {
       }
     }
     return { removed, failures };
+  }
+
+  /**
+   * Moves a Claude Code conversation to another working folder on this machine.
+   * Auxiliary project items (data folder, legacy sub-agent transcripts) move with it.
+   */
+  async relocate(session: SessionInfo, targetCwd: string): Promise<RelocateOutcome> {
+    const { slug, id, file } = this.locate(session);
+    const busy = await this.busyReason(id, file);
+    if (busy) {
+      return { session, cwd: targetCwd, status: 'busy', busy };
+    }
+    const platform = this.options.platform ?? process.platform;
+    const loose = platform === 'win32' || platform === 'darwin';
+    const folder = platform === 'darwin' ? targetCwd.normalize('NFC') : targetCwd;
+    const targetSlug = await this.folderFor(folder, loose);
+    const recorded = await recordedCwd(file);
+    const needsNote = recorded === undefined || !isProjectFolderOf(projectFolderName(folder), recorded, loose);
+    if (targetSlug === slug && !needsNote) {
+      return { session, cwd: folder, status: 'unchanged' };
+    }
+    const destDir = path.join(this.projects, targetSlug);
+    const destTranscript = path.join(destDir, `${id}.jsonl`);
+    if (targetSlug !== slug && (await exists(destTranscript))) {
+      return { session, cwd: folder, status: 'failed', message: 'This conversation already exists in the target folder' };
+    }
+    const st = await statOrNull(file);
+    if (!st) {
+      return { session, cwd: folder, status: 'failed', message: 'This conversation no longer exists' };
+    }
+    const moved: [string, string][] = [];
+    try {
+      if (targetSlug !== slug) {
+        const own = new Set<string>();
+        await this.collectInProject(slug, norm(id), own);
+        await fsp.mkdir(destDir, { recursive: true });
+        const aux = [...own].filter((item) => item !== file).sort();
+        for (const src of aux) {
+          const dest = path.join(destDir, path.basename(src));
+          await fsp.rename(src, dest);
+          moved.push([src, dest]);
+        }
+        await fsp.rename(file, destTranscript);
+        moved.push([file, destTranscript]);
+      }
+      const finalTranscript = targetSlug === slug ? file : destTranscript;
+      if (needsNote) {
+        const last = await readTail(finalTranscript, 1);
+        const line = JSON.stringify({ type: 'relocated', sessionId: id, relocatedCwd: folder });
+        await fsp.appendFile(finalTranscript, `${last.length > 0 && last[0] !== 10 ? '\n' : ''}${line}\n`);
+        await fsp.utimes(finalTranscript, st.atime, st.mtime);
+      }
+      if (targetSlug !== slug) {
+        await this.forgetInIndex(slug, id).catch(() => undefined);
+      }
+      this.metaCache.delete(file);
+      this.metaCache.delete(finalTranscript);
+      this.dataSizes.delete(file.slice(0, -'.jsonl'.length));
+      this.dataSizes.delete(finalTranscript.slice(0, -'.jsonl'.length));
+      return { session, cwd: folder, status: 'relocated' };
+    } catch (error) {
+      for (const [src, dest] of moved.reverse()) {
+        await fsp.rename(dest, src).catch(() => undefined);
+      }
+      return { session, cwd: folder, status: 'failed', message: errorMessage(error) };
+    }
   }
 
   // -------------------------------------------------- moving between machines

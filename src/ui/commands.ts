@@ -1,18 +1,22 @@
+import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { projectFolderName } from '../core/claude';
 import { CODEX_DELETE_UNSUPPORTED, CODEX_NOT_FOUND } from '../core/codex';
 import { formatBytes, relativeTime } from '../core/format';
-import { errorMessage, isDirectory, norm } from '../core/fsx';
+import { errorMessage, isDirectory, mapLimit, norm } from '../core/fsx';
+import { readPreview } from '../core/preview';
 import { type ExportResult, type ImportOutcome, type Manifest, PACKAGE_EXTENSION, PackageError, type PackedConversation } from '../core/transfer';
 import { CancelledError, type DeletionOutcome, type DeletionPlan, type LeftoverGroup, type ProviderId, type SessionInfo } from '../core/types';
 import { type Controller, type ImportItem, uid } from './controller';
-import { previewUri } from './preview';
+import { previewUri, renderPreview } from './preview';
 import { type DeleteMode, updateSetting } from './settings';
 import { type Node, PROVIDER_NAMES, busyText, conversationCount, folderName, leftoverDescription, leftoverLabel } from './tree';
 
 export const VIEW_ID = 'sessionSweeper.sessions';
+const DAY_MS = 86_400_000;
+const SMALL_BYTES = 4096;
 
 export interface CommandContext {
   controller: Controller;
@@ -49,16 +53,22 @@ function targetNodes(view: vscode.TreeView<Node>, node?: Node, nodes?: readonly 
   return view.selection;
 }
 
-/** Session rows among the targets, looked up again so that stale rows never reach a delete. */
+/** Session rows among the targets (expanding folder groups), looked up again so that stale rows never reach a delete. */
 function sessionsIn(controller: Controller, nodes: readonly Node[]): SessionInfo[] {
   const found = new Map<string, SessionInfo>();
-  for (const node of nodes) {
-    if (node.kind !== 'session') {
-      continue;
-    }
-    const fresh = controller.find(node.session.provider, node.session.key);
+  const add = (provider: ProviderId, key: string): void => {
+    const fresh = controller.find(provider, key);
     if (fresh) {
       found.set(uid(fresh), fresh);
+    }
+  };
+  for (const node of nodes) {
+    if (node.kind === 'session') {
+      add(node.session.provider, node.session.key);
+    } else if (node.kind === 'group') {
+      for (const session of node.sessions) {
+        add(session.provider, session.key);
+      }
     }
   }
   return [...found.values()];
@@ -436,8 +446,14 @@ function sameFolder(a: string, b: string): boolean {
   return projectFolderName(a).toLowerCase() === projectFolderName(b).toLowerCase();
 }
 
-/** Lets the user say which folder on this machine conversations from `source` belong to. */
-async function askFolder(group: PackedConversation[], source: string | undefined): Promise<string | undefined> {
+interface AskFolderOptions {
+  title?: string;
+  placeHolder?: string;
+  openLabel?: string;
+}
+
+/** Lets the user say which folder on this machine conversations belong to. */
+async function askFolder(group: { title: string }[], source: string | undefined, opts: AskFolderOptions = {}): Promise<string | undefined> {
   const items: (vscode.QuickPickItem & { folder?: string })[] = [];
   for (const folder of vscode.workspace.workspaceFolders ?? []) {
     if (await isDirectory(folder.uri.fsPath)) {
@@ -447,12 +463,15 @@ async function askFolder(group: PackedConversation[], source: string | undefined
   items.push({ label: `$(folder-opened) ${vscode.l10n.t('Choose a Folder…')}` });
   const picked = await vscode.window.showQuickPick(items, {
     title:
-      group.length === 1
-        ? vscode.l10n.t('Import "{0}"', (group[0] as PackedConversation).title || vscode.l10n.t('(untitled)'))
-        : vscode.l10n.t('Import {0}', conversationCount(group.length)),
-    placeHolder: source
-      ? vscode.l10n.t('Which folder on this machine does it belong to? On the other machine it was {0}', source)
-      : vscode.l10n.t('Which folder on this machine does it belong to?'),
+      opts.title ??
+      (group.length === 1
+        ? vscode.l10n.t('Import "{0}"', group[0]?.title || vscode.l10n.t('(untitled)'))
+        : vscode.l10n.t('Import {0}', conversationCount(group.length))),
+    placeHolder:
+      opts.placeHolder ??
+      (source
+        ? vscode.l10n.t('Which folder on this machine does it belong to? On the other machine it was {0}', source)
+        : vscode.l10n.t('Which folder on this machine does it belong to?')),
     ignoreFocusOut: true,
   });
   if (!picked) {
@@ -462,8 +481,8 @@ async function askFolder(group: PackedConversation[], source: string | undefined
     return picked.folder;
   }
   const chosen = await vscode.window.showOpenDialog({
-    title: vscode.l10n.t('Folder to import into'),
-    openLabel: vscode.l10n.t('Import Here'),
+    title: opts.title ?? vscode.l10n.t('Folder to import into'),
+    openLabel: opts.openLabel ?? vscode.l10n.t('Import Here'),
     canSelectFiles: false,
     canSelectFolders: true,
     canSelectMany: false,
@@ -583,12 +602,21 @@ async function reportImport(context: CommandContext, outcomes: ImportOutcome[]):
   if (imported.length) {
     parts.push(vscode.l10n.t('Claude Code reads its history when it starts. If the import does not show there yet, reload the window.'));
   }
-  if (failed.length === 0) {
-    void vscode.window.showInformationMessage(parts.join(' '));
-    return;
-  }
+  const reload = vscode.l10n.t('Reload Window');
   const showLog = vscode.l10n.t('Show Log');
-  if ((await vscode.window.showWarningMessage(parts.join(' '), showLog)) === showLog) {
+  const actions: string[] = [];
+  if (imported.length) {
+    actions.push(reload);
+  }
+  if (failed.length) {
+    actions.push(showLog);
+  }
+  const choice = failed.length
+    ? await vscode.window.showWarningMessage(parts.join(' '), ...actions)
+    : await vscode.window.showInformationMessage(parts.join(' '), ...actions);
+  if (choice === reload) {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  } else if (choice === showLog) {
     context.log.show();
   }
 }
@@ -628,11 +656,39 @@ async function importCommand(context: CommandContext): Promise<void> {
     );
     return;
   }
-  const folders = await chooseFolders(importable, copies);
+  let selected = importable;
+  if (importable.length > 1) {
+    const pickedItems = await vscode.window.showQuickPick(
+      importable.map((conversation) => ({
+        label: conversation.title || vscode.l10n.t('(untitled)'),
+        description: [
+          conversation.cwd ? folderName(conversation.cwd) : '',
+          copies(conversation.id).length ? vscode.l10n.t('already on this machine') : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        detail: `${relativeTime(conversation.modifiedAt, Date.now(), vscode.env.language)} · ${formatBytes(conversation.bytes)}`,
+        picked: true,
+        conversation,
+      })),
+      {
+        canPickMany: true,
+        ignoreFocusOut: true,
+        matchOnDescription: true,
+        title: vscode.l10n.t('Select conversations to import'),
+        placeHolder: vscode.l10n.t('Uncheck any conversation you want to leave out'),
+      },
+    );
+    if (!pickedItems || pickedItems.length === 0) {
+      return;
+    }
+    selected = pickedItems.map((item) => item.conversation);
+  }
+  const folders = await chooseFolders(selected, copies);
   if (!folders) {
     return;
   }
-  const items = importable.map((conversation): ImportItem => ({ conversation, cwd: folders.get(conversation.id) as string, replace: copies(conversation.id) }));
+  const items = selected.map((conversation): ImportItem => ({ conversation, cwd: folders.get(conversation.id) as string, replace: copies(conversation.id) }));
   const mode = controller.settings.deleteMode;
   const chosen = await confirmImport(
     items.filter((item) => item.replace.length === 0),
@@ -695,6 +751,224 @@ async function searchCommand(context: CommandContext): Promise<void> {
   }
 }
 
+// --------------------------------------------------------------- extra actions
+
+async function relocateCommand(context: CommandContext, node?: Node, nodes?: readonly Node[]): Promise<void> {
+  const { controller, view } = context;
+  const chosen = targetNodes(view, node, nodes);
+  const sessions = chosen.length
+    ? sessionsIn(controller, chosen).filter((session) => session.provider === 'claude')
+    : await pickSessions(
+        controller,
+        {
+          title: vscode.l10n.t('Move conversations to another folder'),
+          placeHolder: vscode.l10n.t('Select the Claude Code conversations to move'),
+          none: vscode.l10n.t('There are no Claude Code conversations to move.'),
+        },
+        ['claude'],
+      );
+  if (sessions.length === 0) {
+    return;
+  }
+  const idle = sessions.filter((session) => !session.busy);
+  if (idle.length === 0) {
+    const only = sessions[0] as SessionInfo;
+    void vscode.window.showInformationMessage(
+      sessions.length === 1
+        ? busyText(only.provider, only.busy ?? 'process')
+        : vscode.l10n.t('All selected conversations are in use. Close them first, then refresh.'),
+    );
+    return;
+  }
+  const target = await askFolder(
+    idle.map((session) => ({ title: titleOf(session) })),
+    idle.length === 1 ? idle[0]?.cwd : undefined,
+    {
+      title:
+        idle.length === 1
+          ? vscode.l10n.t('Move "{0}" to another folder', titleOf(idle[0] as SessionInfo))
+          : vscode.l10n.t('Move {0} to another folder', conversationCount(idle.length)),
+      placeHolder: vscode.l10n.t('Which folder on this machine should it move to?'),
+      openLabel: vscode.l10n.t('Move Here'),
+    },
+  );
+  if (!target) {
+    return;
+  }
+  const outcomes = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Moving conversations…'), cancellable: idle.length > 1 },
+    (progress, token) => controller.relocateSessions(idle, target, (message) => progress.report({ message }), token),
+  );
+  const moved = outcomes.filter((outcome) => outcome.status === 'relocated');
+  const unchanged = outcomes.filter((outcome) => outcome.status === 'unchanged');
+  const failed = outcomes.filter((outcome) => outcome.status === 'failed' || outcome.status === 'busy');
+  const parts: string[] = [];
+  if (moved.length === 1) {
+    parts.push(vscode.l10n.t('Moved "{0}" to {1}.', titleOf((moved[0] as typeof moved[number]).session), target));
+  } else if (moved.length > 1) {
+    parts.push(vscode.l10n.t('Moved {0} to {1}.', conversationCount(moved.length), target));
+  }
+  if (unchanged.length > 0 && moved.length === 0 && failed.length === 0) {
+    parts.push(vscode.l10n.t('Already in {0}.', target));
+  }
+  if (failed.length > 0) {
+    parts.push(vscode.l10n.t('{0} could not be moved.', conversationCount(failed.length)));
+  }
+  if (moved.length > 0) {
+    parts.push(vscode.l10n.t('Claude Code reads its history when it starts. If the conversation does not show there yet, reload the window.'));
+  }
+  const reload = vscode.l10n.t('Reload Window');
+  const showLog = vscode.l10n.t('Show Log');
+  const actions: string[] = [];
+  if (moved.length > 0) {
+    actions.push(reload);
+  }
+  if (failed.length > 0) {
+    actions.push(showLog);
+  }
+  const choice = failed.length
+    ? await vscode.window.showWarningMessage(parts.join(' '), ...actions)
+    : await vscode.window.showInformationMessage(parts.join(' '), ...actions);
+  if (choice === reload) {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  } else if (choice === showLog) {
+    context.log.show();
+  }
+}
+
+async function exportMarkdownCommand(context: CommandContext, session: SessionInfo | undefined): Promise<void> {
+  if (!session) {
+    return;
+  }
+  const downloads = path.join(os.homedir(), 'Downloads');
+  const safeName =
+    session.title
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60)
+      .replace(/[. ]+$/, '') || session.id.slice(0, 8);
+  const target = await vscode.window.showSaveDialog({
+    title: vscode.l10n.t('Export conversation as Markdown'),
+    saveLabel: vscode.l10n.t('Export'),
+    filters: { [vscode.l10n.t('Markdown')]: ['md'] },
+    defaultUri: vscode.Uri.file(path.join((await isDirectory(downloads)) ? downloads : os.homedir(), `${safeName}.md`)),
+  });
+  if (!target) {
+    return;
+  }
+  try {
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Exporting Markdown…'), cancellable: true },
+      async (_progress, token) => {
+        const abort = new AbortController();
+        const subscription = token.onCancellationRequested(() => abort.abort());
+        try {
+          const preview = await readPreview(session, { keep: Infinity, maxCharsPerMessage: Infinity, signal: abort.signal });
+          const markdown = renderPreview(session, preview);
+          await fsp.writeFile(target.fsPath, markdown, 'utf8');
+        } finally {
+          subscription.dispose();
+        }
+      },
+    );
+    const openFile = vscode.l10n.t('Open File');
+    if ((await vscode.window.showInformationMessage(vscode.l10n.t('Exported "{0}" to Markdown.', titleOf(session)), openFile)) === openFile) {
+      const doc = await vscode.workspace.openTextDocument(target);
+      await vscode.window.showTextDocument(doc);
+    }
+  } catch (error) {
+    if (!(error instanceof CancelledError)) {
+      context.log.error(`Exporting Markdown to ${target.fsPath} failed: ${errorMessage(error)}`);
+      void vscode.window.showErrorMessage(vscode.l10n.t('The export failed: {0}', errorMessage(error)));
+    }
+  }
+}
+
+interface SweepPreset {
+  label: string;
+  description: string;
+  sessions: SessionInfo[];
+}
+
+async function sweepCommand(context: CommandContext): Promise<void> {
+  const { controller } = context;
+  await ensureLoaded(controller);
+  const idle = [...controller.state.claude.sessions, ...controller.state.codex.sessions].filter((session) => !session.busy);
+  if (idle.length === 0) {
+    void vscode.window.showInformationMessage(vscode.l10n.t('There are no conversations to delete.'));
+    return;
+  }
+  const now = Date.now();
+  const uniqueCwds = [...new Set(idle.map((session) => session.cwd).filter((cwd): cwd is string => cwd !== undefined && isNativePath(cwd)))];
+  const missingDirs = new Set<string>();
+  await mapLimit(uniqueCwds, 8, async (cwd) => {
+    if (!(await isDirectory(cwd))) {
+      missingDirs.add(cwd);
+    }
+  });
+  const summarize = (list: SessionInfo[]): string =>
+    `${conversationCount(list.length)} · ${formatBytes(list.reduce((sum, session) => sum + session.sizeBytes, 0))}`;
+  const candidates: { label: string; sessions: SessionInfo[] }[] = [
+    { label: vscode.l10n.t('Older than 30 days'), sessions: idle.filter((session) => now - session.modifiedAt > 30 * DAY_MS) },
+    { label: vscode.l10n.t('Older than 90 days'), sessions: idle.filter((session) => now - session.modifiedAt > 90 * DAY_MS) },
+    { label: vscode.l10n.t('Deleted project folders'), sessions: idle.filter((session) => session.cwd !== undefined && missingDirs.has(session.cwd)) },
+    { label: vscode.l10n.t('Archived Codex conversations'), sessions: idle.filter((session) => session.provider === 'codex' && session.archived === true) },
+    { label: vscode.l10n.t('Small conversations (< 4 KB)'), sessions: idle.filter((session) => !session.sizePending && session.sizeBytes < SMALL_BYTES) },
+  ];
+  const presets: SweepPreset[] = candidates
+    .filter((candidate) => candidate.sessions.length > 0)
+    .map((candidate) => ({
+      label: candidate.label,
+      description: summarize(candidate.sessions),
+      sessions: candidate.sessions,
+    }));
+  if (presets.length === 0) {
+    void vscode.window.showInformationMessage(vscode.l10n.t('No conversations match any sweep rule.'));
+    return;
+  }
+  const preset = await vscode.window.showQuickPick(presets, {
+    title: vscode.l10n.t('Sweep by Rule'),
+    placeHolder: vscode.l10n.t('Choose a cleanup rule'),
+  });
+  if (!preset) {
+    return;
+  }
+  const ordered = [...preset.sessions].sort((a, b) => a.modifiedAt - b.modifiedAt);
+  const picked = await vscode.window.showQuickPick(
+    ordered.map((session) => ({
+      label: titleOf(session),
+      description: [PROVIDER_NAMES[session.provider], session.cwd ? folderName(session.cwd) : ''].filter(Boolean).join(' · '),
+      detail: `${relativeTime(session.modifiedAt, now, vscode.env.language)} · ${formatBytes(session.sizeBytes)}`,
+      picked: true,
+      session,
+    })),
+    {
+      canPickMany: true,
+      ignoreFocusOut: true,
+      matchOnDescription: true,
+      title: preset.label,
+      placeHolder: vscode.l10n.t('Review and uncheck any conversation you want to keep'),
+    },
+  );
+  const chosen = picked?.map((item) => item.session) ?? [];
+  if (chosen.length === 0) {
+    return;
+  }
+  let plans: DeletionPlan[];
+  try {
+    plans = await inView(() => controller.plan(chosen));
+  } catch (error) {
+    void vscode.window.showErrorMessage(vscode.l10n.t('Could not work out what to delete: {0}', errorMessage(error)));
+    await controller.refresh();
+    return;
+  }
+  const mode = await confirmDeletion(plans, controller.settings.deleteMode, 0);
+  if (mode) {
+    await runDeletion(context, chosen, mode);
+  }
+}
+
 // --------------------------------------------------------------- registration
 
 export function registerCommands(context: CommandContext): vscode.Disposable[] {
@@ -707,12 +981,16 @@ export function registerCommands(context: CommandContext): vscode.Disposable[] {
     register('refresh', () => inView(() => controller.refresh())),
     register('search', () => searchCommand(context)),
     register('clearSearch', () => controller.clearFilter()),
+    register('filterWorkspaceOnly', () => controller.setWorkspaceOnly(true)),
+    register('showAllWorkspaces', () => controller.setWorkspaceOnly(false)),
     register('delete', (node?: Node, nodes?: readonly Node[]) => deleteCommand(context, false, node, nodes)),
     register('deletePermanently', (node?: Node, nodes?: readonly Node[]) => deleteCommand(context, true, node, nodes)),
+    register('deleteGroup', (node?: Node, nodes?: readonly Node[]) => deleteCommand(context, false, node, nodes)),
+    register('exportGroup', (node?: Node, nodes?: readonly Node[]) => exportCommand(context, node, nodes)),
     register('preview', async (node?: Node) => {
       const session = sessionOf(node);
       if (session) {
-        const document = await vscode.workspace.openTextDocument(previewUri(session));
+        const document = await vscode.workspace.openTextDocument(previewUri(session, controller.state.filter?.query));
         await vscode.window.showTextDocument(document, { preview: true });
       }
     }),
@@ -728,6 +1006,17 @@ export function registerCommands(context: CommandContext): vscode.Disposable[] {
         await vscode.env.clipboard.writeText(session.id);
       }
     }),
+    register('copyResumeCommand', async (node?: Node) => {
+      const session = sessionOf(node);
+      if (session) {
+        const command = session.provider === 'claude' ? `claude --resume ${session.id}` : `codex resume ${session.id}`;
+        await vscode.env.clipboard.writeText(command);
+        vscode.window.setStatusBarMessage(vscode.l10n.t('Copied: {0}', command), 3000);
+      }
+    }),
+    register('relocate', (node?: Node, nodes?: readonly Node[]) => relocateCommand(context, node, nodes)),
+    register('exportMarkdown', (node?: Node) => exportMarkdownCommand(context, sessionOf(node))),
+    register('sweep', () => sweepCommand(context)),
     register('explainBusy', async (node?: Node) => {
       const session = sessionOf(node);
       if (!session) {
@@ -749,10 +1038,11 @@ export function registerCommands(context: CommandContext): vscode.Disposable[] {
     register('groupByFolder', () => updateSetting('groupBy', 'folder')),
     register('groupByNone', () => updateSetting('groupBy', 'none')),
     register('sortByModified', () => updateSetting('sortBy', 'modified')),
+    register('sortByOldest', () => updateSetting('sortBy', 'oldest')),
     register('sortBySize', () => updateSetting('sortBy', 'size')),
     register('sortByTitle', () => updateSetting('sortBy', 'title')),
     // The menu shows these, with a check mark in the title, in place of the option that is already active.
-    ...['groupByFolder', 'groupByNone', 'sortByModified', 'sortBySize', 'sortByTitle'].map((name) => register(`${name}.active`, () => undefined)),
+    ...['groupByFolder', 'groupByNone', 'sortByModified', 'sortByOldest', 'sortBySize', 'sortByTitle'].map((name) => register(`${name}.active`, () => undefined)),
     register('openSettings', () => vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${context.extensionId}`)),
     register('showLog', () => context.log.show()),
   ];

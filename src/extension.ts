@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { ExportResult, ImportOutcome } from './core/transfer';
-import type { CleanResult, DeletionOutcome, LeftoverGroup, SessionInfo } from './core/types';
+import type { CleanResult, DeletionOutcome, LeftoverGroup, RelocateOutcome, SessionInfo } from './core/types';
 import { VIEW_ID, inView, registerCommands } from './ui/commands';
 import { Controller, uid } from './ui/controller';
 import { PREVIEW_SCHEME, PreviewProvider, previewUri } from './ui/preview';
@@ -24,10 +24,15 @@ export interface SweeperApi {
   exportSessions(ids: string[], file: string): Promise<ExportResult>;
   /** Imports everything in a package into one working folder without asking, replacing copies that are already there. */
   importPackage(file: string, cwd: string, mode: DeleteMode): Promise<ImportOutcome[]>;
+  /** Moves Claude Code conversations to another working folder on this machine without asking. */
+  relocateSessions(ids: string[], cwd: string): Promise<RelocateOutcome[]>;
+  /** Toggles filtering to conversations belonging to open workspace folders. */
+  setWorkspaceOnly(enabled: boolean): void;
 }
 
 /** How long a loaded list is considered fresh when the view is shown again. */
 const STALE_AFTER_MS = 15_000;
+const RECENT_UNLOCK_MS = 30_500;
 
 export function activate(context: vscode.ExtensionContext): SweeperApi {
   const log = vscode.window.createOutputChannel('Session Sweeper', { log: true });
@@ -35,12 +40,39 @@ export function activate(context: vscode.ExtensionContext): SweeperApi {
   const tree = new SessionTree(controller);
   const view = vscode.window.createTreeView<Node>(VIEW_ID, { treeDataProvider: tree, canSelectMany: true, showCollapseAll: true });
   let loadedAt = 0;
+  let unlockTimer: NodeJS.Timeout | undefined;
+
+  const clearUnlockTimer = (): void => {
+    if (unlockTimer !== undefined) {
+      clearTimeout(unlockTimer);
+      unlockTimer = undefined;
+    }
+  };
 
   const reload = (): Thenable<void> =>
     inView(async () => {
       await controller.refresh();
       loadedAt = Date.now();
     });
+
+  const scheduleRecentUnlock = (): void => {
+    clearUnlockTimer();
+    if (!view.visible) {
+      return;
+    }
+    const recent = [...controller.state.claude.sessions, ...controller.state.codex.sessions].filter((session) => session.busy === 'recent');
+    if (recent.length === 0) {
+      return;
+    }
+    const earliest = Math.min(...recent.map((session) => session.modifiedAt));
+    const delay = Math.max(500, earliest + RECENT_UNLOCK_MS - Date.now());
+    unlockTimer = setTimeout(() => {
+      unlockTimer = undefined;
+      if (view.visible) {
+        void reload();
+      }
+    }, delay);
+  };
 
   const syncContext = (): void => {
     const state = controller.state;
@@ -51,14 +83,30 @@ export function activate(context: vscode.ExtensionContext): SweeperApi {
         name = 'none';
       } else if (state.filter && shown === 0) {
         name = 'noMatch';
+      } else if (state.workspaceOnly && shown === 0) {
+        name = 'noWorkspaceMatch';
       } else {
         name = 'ok';
       }
     }
     void vscode.commands.executeCommand('setContext', 'sessionSweeper.state', name);
     void vscode.commands.executeCommand('setContext', 'sessionSweeper.filterActive', state.filter !== undefined);
+    void vscode.commands.executeCommand('setContext', 'sessionSweeper.workspaceOnly', state.workspaceOnly);
     // Not when nothing matched: the view says so itself then, and newer VS Code versions hide that while a message is set.
-    view.message = state.filter && shown > 0 ? vscode.l10n.t('Conversations containing "{0}"', state.filter.query) : undefined;
+    if (shown > 0) {
+      if (state.filter && state.workspaceOnly) {
+        view.message = vscode.l10n.t('Current workspace · containing "{0}"', state.filter.query);
+      } else if (state.filter) {
+        view.message = vscode.l10n.t('Conversations containing "{0}"', state.filter.query);
+      } else if (state.workspaceOnly) {
+        view.message = vscode.l10n.t('Current workspace only');
+      } else {
+        view.message = undefined;
+      }
+    } else {
+      view.message = undefined;
+    }
+    scheduleRecentUnlock();
   };
   /** The menus mark the active grouping and sorting; they read it from these context keys. */
   const syncOptions = (): void => {
@@ -76,8 +124,21 @@ export function activate(context: vscode.ExtensionContext): SweeperApi {
     controller.onDidChange(syncContext),
     vscode.workspace.registerTextDocumentContentProvider(PREVIEW_SCHEME, new PreviewProvider(controller)),
     view.onDidChangeVisibility((event) => {
-      if (event.visible && Date.now() - loadedAt > STALE_AFTER_MS) {
-        void reload();
+      if (event.visible) {
+        if (Date.now() - loadedAt > STALE_AFTER_MS) {
+          void reload();
+        } else {
+          scheduleRecentUnlock();
+        }
+      } else {
+        clearUnlockTimer();
+      }
+    }),
+    new vscode.Disposable(clearUnlockTimer),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (controller.state.workspaceOnly) {
+        syncContext();
+        tree.redraw();
       }
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
@@ -139,6 +200,14 @@ export function activate(context: vscode.ExtensionContext): SweeperApi {
       }));
       return controller.importPackage(file, items, mode);
     },
+    relocateSessions: (ids, cwd) => {
+      const wanted = new Set(ids);
+      return controller.relocateSessions(
+        controller.state.claude.sessions.filter((session) => wanted.has(uid(session))),
+        cwd,
+      );
+    },
+    setWorkspaceOnly: (enabled) => controller.setWorkspaceOnly(enabled),
   };
 }
 

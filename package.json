@@ -2,7 +2,7 @@
   "name": "session-sweeper",
   "displayName": "Session Sweeper for Claude Code & Codex",
   "description": "%description%",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "YW",
   "license": "MIT",
   "engines": {
@@ -76,6 +76,11 @@
         "view": "sessionSweeper.sessions",
         "contents": "%welcome.noMatch%",
         "when": "sessionSweeper.state == 'noMatch'"
+      },
+      {
+        "view": "sessionSweeper.sessions",
+        "contents": "%welcome.noWorkspaceMatch%",
+        "when": "sessionSweeper.state == 'noWorkspaceMatch'"
       }
     ],
     "commands": [
@@ -180,6 +185,16 @@
         "category": "Session Sweeper"
       },
       {
+        "command": "sessionSweeper.sortByOldest",
+        "title": "%cmd.sortByOldest%",
+        "category": "Session Sweeper"
+      },
+      {
+        "command": "sessionSweeper.sortByOldest.active",
+        "title": "%cmd.sortByOldest.active%",
+        "category": "Session Sweeper"
+      },
+      {
         "command": "sessionSweeper.sortBySize",
         "title": "%cmd.sortBySize%",
         "category": "Session Sweeper"
@@ -197,6 +212,48 @@
       {
         "command": "sessionSweeper.sortByTitle.active",
         "title": "%cmd.sortByTitle.active%",
+        "category": "Session Sweeper"
+      },
+      {
+        "command": "sessionSweeper.filterWorkspaceOnly",
+        "title": "%cmd.filterWorkspaceOnly%",
+        "category": "Session Sweeper"
+      },
+      {
+        "command": "sessionSweeper.showAllWorkspaces",
+        "title": "%cmd.showAllWorkspaces%",
+        "category": "Session Sweeper"
+      },
+      {
+        "command": "sessionSweeper.deleteGroup",
+        "title": "%cmd.deleteGroup%",
+        "category": "Session Sweeper",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "sessionSweeper.exportGroup",
+        "title": "%cmd.exportGroup%",
+        "category": "Session Sweeper",
+        "icon": "$(export)"
+      },
+      {
+        "command": "sessionSweeper.relocate",
+        "title": "%cmd.relocate%",
+        "category": "Session Sweeper"
+      },
+      {
+        "command": "sessionSweeper.copyResumeCommand",
+        "title": "%cmd.copyResumeCommand%",
+        "category": "Session Sweeper"
+      },
+      {
+        "command": "sessionSweeper.exportMarkdown",
+        "title": "%cmd.exportMarkdown%",
+        "category": "Session Sweeper"
+      },
+      {
+        "command": "sessionSweeper.sweep",
+        "title": "%cmd.sweep%",
         "category": "Session Sweeper"
       },
       {
@@ -238,6 +295,16 @@
           "group": "navigation@3"
         },
         {
+          "command": "sessionSweeper.filterWorkspaceOnly",
+          "when": "view == sessionSweeper.sessions && !sessionSweeper.workspaceOnly",
+          "group": "1_view@0"
+        },
+        {
+          "command": "sessionSweeper.showAllWorkspaces",
+          "when": "view == sessionSweeper.sessions && sessionSweeper.workspaceOnly",
+          "group": "1_view@0"
+        },
+        {
           "submenu": "sessionSweeper.groupMenu",
           "when": "view == sessionSweeper.sessions",
           "group": "1_view@1"
@@ -256,6 +323,11 @@
           "command": "sessionSweeper.cleanLeftovers",
           "when": "view == sessionSweeper.sessions",
           "group": "2_actions@2"
+        },
+        {
+          "command": "sessionSweeper.sweep",
+          "when": "view == sessionSweeper.sessions",
+          "group": "2_actions@3"
         },
         {
           "command": "sessionSweeper.showLog",
@@ -302,24 +374,34 @@
           "group": "1@1"
         },
         {
+          "command": "sessionSweeper.sortByOldest",
+          "when": "sessionSweeper.sortBy != 'oldest'",
+          "group": "1@2"
+        },
+        {
+          "command": "sessionSweeper.sortByOldest.active",
+          "when": "sessionSweeper.sortBy == 'oldest'",
+          "group": "1@2"
+        },
+        {
           "command": "sessionSweeper.sortBySize",
           "when": "sessionSweeper.sortBy != 'size'",
-          "group": "1@2"
+          "group": "1@3"
         },
         {
           "command": "sessionSweeper.sortBySize.active",
           "when": "sessionSweeper.sortBy == 'size'",
-          "group": "1@2"
+          "group": "1@3"
         },
         {
           "command": "sessionSweeper.sortByTitle",
           "when": "sessionSweeper.sortBy != 'title'",
-          "group": "1@3"
+          "group": "1@4"
         },
         {
           "command": "sessionSweeper.sortByTitle.active",
           "when": "sessionSweeper.sortBy == 'title'",
-          "group": "1@3"
+          "group": "1@4"
         }
       ],
       "view/item/context": [
@@ -359,9 +441,34 @@
           "group": "1_open@3"
         },
         {
+          "command": "sessionSweeper.copyResumeCommand",
+          "when": "view == sessionSweeper.sessions && viewItem =~ /^session\\./",
+          "group": "1_open@4"
+        },
+        {
           "command": "sessionSweeper.export",
           "when": "view == sessionSweeper.sessions && viewItem =~ /^session\\.claude\\./",
           "group": "1_transfer@1"
+        },
+        {
+          "command": "sessionSweeper.relocate",
+          "when": "view == sessionSweeper.sessions && viewItem == session.claude.idle",
+          "group": "1_transfer@2"
+        },
+        {
+          "command": "sessionSweeper.exportMarkdown",
+          "when": "view == sessionSweeper.sessions && viewItem =~ /^session\\./",
+          "group": "1_transfer@3"
+        },
+        {
+          "command": "sessionSweeper.exportGroup",
+          "when": "view == sessionSweeper.sessions && viewItem == group.claude",
+          "group": "1_transfer@1"
+        },
+        {
+          "command": "sessionSweeper.deleteGroup",
+          "when": "view == sessionSweeper.sessions && viewItem =~ /^group\\./",
+          "group": "2_delete@1"
         },
         {
           "command": "sessionSweeper.delete",
@@ -444,6 +551,42 @@
         {
           "command": "sessionSweeper.sortByTitle.active",
           "when": "false"
+        },
+        {
+          "command": "sessionSweeper.sortByOldest",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.sortByOldest.active",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.copyResumeCommand",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.relocate",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.exportMarkdown",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.deleteGroup",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.exportGroup",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.filterWorkspaceOnly",
+          "when": "false"
+        },
+        {
+          "command": "sessionSweeper.showAllWorkspaces",
+          "when": "false"
         }
       ]
     },
@@ -490,11 +633,13 @@
           "type": "string",
           "enum": [
             "modified",
+            "oldest",
             "size",
             "title"
           ],
           "enumDescriptions": [
             "%config.sortBy.modified%",
+            "%config.sortBy.oldest%",
             "%config.sortBy.size%",
             "%config.sortBy.title%"
           ],

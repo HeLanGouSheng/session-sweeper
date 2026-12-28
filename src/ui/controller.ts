@@ -1,6 +1,7 @@
 import * as fsp from 'fs/promises';
+import * as path from 'path';
 import * as vscode from 'vscode';
-import { ClaudeStore } from '../core/claude';
+import { ClaudeStore, isProjectFolderOf } from '../core/claude';
 import { CodexStore } from '../core/codex';
 import { findCodexExecutable } from '../core/codexExe';
 import { formatBytes } from '../core/format';
@@ -24,6 +25,7 @@ import {
   type LeftoverGroup,
   type LeftoverKind,
   type ProviderId,
+  type RelocateOutcome,
   type Remover,
   type SessionInfo,
 } from '../core/types';
@@ -46,6 +48,7 @@ export interface State {
   codex: ProviderState;
   leftovers: LeftoverGroup[];
   filter?: Filter;
+  workspaceOnly: boolean;
 }
 
 /** One conversation of a package and what importing it involves. */
@@ -74,7 +77,13 @@ export class Controller implements vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
 
-  private current: State = { loaded: false, claude: { available: false, sessions: [] }, codex: { available: false, sessions: [] }, leftovers: [] };
+  private current: State = {
+    loaded: false,
+    claude: { available: false, sessions: [] },
+    codex: { available: false, sessions: [] },
+    leftovers: [],
+    workspaceOnly: false,
+  };
   private stores: Stores | undefined;
   private running: Promise<void> | undefined;
   private followUp: Promise<void> | undefined;
@@ -120,11 +129,22 @@ export class Controller implements vscode.Disposable {
     return this.stores;
   }
 
-  /** Sessions of one tool with the search filter applied. */
+  /** Sessions of one tool with the workspace and search filters applied. */
   visible(provider: ProviderId): SessionInfo[] {
-    const { filter } = this.current;
-    const sessions = this.current[provider].sessions;
+    const { filter, workspaceOnly } = this.current;
+    let sessions = this.current[provider].sessions;
+    if (workspaceOnly) {
+      const roots = workspaceFolderPaths();
+      sessions = sessions.filter((session) => isInWorkspace(session, roots));
+    }
     return filter ? sessions.filter((session) => filter.matches.has(uid(session))) : sessions;
+  }
+
+  setWorkspaceOnly(enabled: boolean): void {
+    if (this.current.workspaceOnly !== enabled) {
+      this.current = { ...this.current, workspaceOnly: enabled };
+      this.changed.fire();
+    }
   }
 
   find(provider: ProviderId, key: string): SessionInfo | undefined {
@@ -320,6 +340,40 @@ export class Controller implements vscode.Disposable {
     return total;
   }
 
+  // -------------------------------------------------- relocating locally
+
+  /** Moves Claude Code conversations to another working folder on this machine. */
+  async relocateSessions(
+    sessions: SessionInfo[],
+    cwd: string,
+    report?: (message: string) => void,
+    token?: vscode.CancellationToken,
+  ): Promise<RelocateOutcome[]> {
+    const { claude } = this.resolve();
+    const outcomes: RelocateOutcome[] = [];
+    for (const session of sessions) {
+      if (token?.isCancellationRequested) {
+        break;
+      }
+      report?.(session.title || session.id);
+      let outcome: RelocateOutcome;
+      try {
+        outcome = await claude.relocate(session, cwd);
+      } catch (error) {
+        outcome = { session, cwd, status: 'failed', message: errorMessage(error) };
+      }
+      const line = `Relocate "${session.title}" [${session.id}] → ${cwd}: ${outcome.status}`;
+      if (outcome.status === 'failed') {
+        this.log.warn(`${line}: ${outcome.message ?? ''}`);
+      } else {
+        this.log.info(line);
+      }
+      outcomes.push(outcome);
+    }
+    await this.refresh();
+    return outcomes;
+  }
+
   // -------------------------------------------------- moving between machines
 
   /** Packs Claude Code conversations into one file for another machine. Nothing on this machine changes. */
@@ -445,6 +499,29 @@ export class Controller implements vscode.Disposable {
 
 function percent(done: number, total: number): string {
   return `${total > 0 ? Math.floor((done / total) * 100) : 100}%`;
+}
+
+function workspaceFolderPaths(): string[] {
+  return (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
+}
+
+function isInWorkspace(session: SessionInfo, workspacePaths: readonly string[]): boolean {
+  const loose = process.platform === 'win32' || process.platform === 'darwin';
+  const normalize = (value: string): string => {
+    const resolved = path.resolve(value);
+    return loose ? resolved.toLowerCase() : resolved;
+  };
+  for (const wsPath of workspacePaths) {
+    if (session.cwd) {
+      const rel = path.relative(normalize(wsPath), normalize(session.cwd));
+      if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+        return true;
+      }
+    } else if (session.provider === 'claude' && isProjectFolderOf(session.groupKey, wsPath, loose)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Where the Codex editor extension is installed in this editor, if it is. Its bundled CLI matches the data format in use. */

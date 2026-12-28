@@ -70,6 +70,16 @@ export type OutcomeStatus =
   /** Nothing was touched for another reason (see `failures`). */
   | 'failed';
 
+export type RelocateStatus = 'relocated' | 'unchanged' | 'busy' | 'failed';
+
+export interface RelocateOutcome {
+  session: SessionInfo;
+  cwd: string;
+  status: RelocateStatus;
+  busy?: BusyReason;
+  message?: string;
+}
+
 export interface DeletionOutcome {
   session: SessionInfo;
   status: OutcomeStatus;

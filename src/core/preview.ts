@@ -1,5 +1,6 @@
 import { createReadStream } from 'fs';
 import * as readline from 'readline';
+import { textContains } from './search';
 import { asObject, asString, contentText, parseJsonObject, stripWrappers } from './text';
 import { CancelledError, type SessionInfo } from './types';
 
@@ -11,18 +12,28 @@ export interface PreviewMessage {
   time?: number;
 }
 
+export interface MatchedPreviewMessage {
+  /** 1-based position of this message in the conversation. */
+  index: number;
+  message: PreviewMessage;
+}
+
 export interface Preview {
   /** The first messages of the conversation. */
   head: PreviewMessage[];
   /** The last messages, when the conversation is longer than what is kept. */
   tail: PreviewMessage[];
   total: number;
+  /** Messages between `head` and `tail` that matched `matchQuery`, in order. */
+  middleMatches?: MatchedPreviewMessage[];
 }
 
 export interface PreviewOptions {
   /** How many messages to keep from each end. */
   keep?: number;
   maxCharsPerMessage?: number;
+  matchQuery?: string;
+  maxMiddleMatches?: number;
   signal?: AbortSignal;
 }
 
@@ -124,9 +135,12 @@ function withTime(message: RawMessage, time: number | undefined): RawMessage {
 export async function readPreview(session: SessionInfo, options: PreviewOptions = {}): Promise<Preview> {
   const keep = options.keep ?? 40;
   const maxChars = options.maxCharsPerMessage ?? 4000;
+  const matchQuery = options.matchQuery;
+  const maxMiddleMatches = options.maxMiddleMatches ?? 30;
   const parse = session.provider === 'claude' ? claudeMessage : codexMessage;
   const head: PreviewMessage[] = [];
-  const tail: PreviewMessage[] = [];
+  const tailBuffer: MatchedPreviewMessage[] = [];
+  const middleMatches: MatchedPreviewMessage[] = [];
   let total = 0;
   let current: RawMessage | undefined;
 
@@ -143,9 +157,12 @@ export async function readPreview(session: SessionInfo, options: PreviewOptions 
     if (head.length < keep) {
       head.push(message);
     } else {
-      tail.push(message);
-      if (tail.length > keep) {
-        tail.shift();
+      tailBuffer.push({ index: total, message });
+      if (tailBuffer.length > keep) {
+        const evicted = tailBuffer.shift() as MatchedPreviewMessage;
+        if (matchQuery && middleMatches.length < maxMiddleMatches && textContains(evicted.message.text, matchQuery)) {
+          middleMatches.push(evicted);
+        }
       }
     }
     current = undefined;
@@ -176,5 +193,6 @@ export async function readPreview(session: SessionInfo, options: PreviewOptions 
     }
   }
   flush();
-  return { head, tail, total };
+  const tail = tailBuffer.map((entry) => entry.message);
+  return middleMatches.length > 0 ? { head, tail, total, middleMatches } : { head, tail, total };
 }

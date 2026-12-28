@@ -9,13 +9,17 @@ import { PROVIDER_NAMES } from './tree';
 export const PREVIEW_SCHEME = 'session-sweeper';
 
 /** A read-only document showing what was said in a conversation. Nothing is rendered or fetched; it is plain text. */
-export function previewUri(session: SessionInfo): vscode.Uri {
+export function previewUri(session: SessionInfo, query?: string): vscode.Uri {
   const name = (session.title || session.id).replace(/[\\/:*?"<>|#%\r\n]+/g, ' ').trim().slice(0, 60) || session.id;
+  const params = new URLSearchParams({ provider: session.provider, key: session.key, at: String(Math.round(session.modifiedAt)) });
+  if (query) {
+    params.set('q', query);
+  }
   return vscode.Uri.from({
     scheme: PREVIEW_SCHEME,
     path: `/${name}.md`,
     // The modification time makes a changed conversation a new document instead of a cached one.
-    query: new URLSearchParams({ provider: session.provider, key: session.key, at: String(Math.round(session.modifiedAt)) }).toString(),
+    query: params.toString(),
   });
 }
 
@@ -31,9 +35,10 @@ function tally(tools: string[]): string {
   return [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(', ');
 }
 
-function renderMessage(message: PreviewMessage, provider: ProviderId): string {
+function renderMessage(message: PreviewMessage, provider: ProviderId, index?: number): string {
   const who = message.role === 'user' ? vscode.l10n.t('You') : PROVIDER_NAMES[provider];
-  const parts = [`**${who}**${clock(message.time)}`];
+  const heading = index !== undefined ? `**#${index} · ${who}**${clock(message.time)}` : `**${who}**${clock(message.time)}`;
+  const parts = [heading];
   if (message.text) {
     parts.push(message.text);
   }
@@ -43,7 +48,7 @@ function renderMessage(message: PreviewMessage, provider: ProviderId): string {
   return parts.join('\n\n');
 }
 
-export function renderPreview(session: SessionInfo, preview: Preview): string {
+export function renderPreview(session: SessionInfo, preview: Preview, query?: string): string {
   const facts = [PROVIDER_NAMES[session.provider]];
   if (session.cwd) {
     facts.push(session.cwd);
@@ -57,8 +62,16 @@ export function renderPreview(session: SessionInfo, preview: Preview): string {
   }
   blocks.push('---');
   blocks.push(...preview.head.map((message) => renderMessage(message, session.provider)));
-  const hidden = preview.total - preview.head.length - preview.tail.length;
-  if (hidden > 0) {
+  const middle = preview.middleMatches ?? [];
+  const hidden = preview.total - preview.head.length - preview.tail.length - middle.length;
+  if (middle.length > 0 && query) {
+    blocks.push('---', `*${vscode.l10n.t('{0} matching message(s) for "{1}" in between:', middle.length, query)}*`);
+    blocks.push(...middle.map((entry) => renderMessage(entry.message, session.provider, entry.index)));
+    if (hidden > 0) {
+      blocks.push(`*${vscode.l10n.t('{0} other messages in between are not shown.', hidden)}*`);
+    }
+    blocks.push('---');
+  } else if (hidden > 0) {
     blocks.push('---', `*${vscode.l10n.t('{0} messages in between are not shown.', hidden)}*`, '---');
   }
   blocks.push(...preview.tail.map((message) => renderMessage(message, session.provider)));
@@ -75,10 +88,12 @@ export class PreviewProvider implements vscode.TextDocumentContentProvider {
     if (!session) {
       return vscode.l10n.t('This conversation no longer exists.');
     }
+    const query = params.get('q') || undefined;
     const abort = new AbortController();
     const subscription = token.onCancellationRequested(() => abort.abort());
     try {
-      return renderPreview(session, await readPreview(session, { signal: abort.signal }));
+      const options = query ? { signal: abort.signal, matchQuery: query } : { signal: abort.signal };
+      return renderPreview(session, await readPreview(session, options), query);
     } catch (error) {
       return vscode.l10n.t('The conversation could not be read: {0}', errorMessage(error));
     } finally {

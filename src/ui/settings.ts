@@ -5,7 +5,7 @@ import { defaultClaudeTempRoots } from '../core/claude';
 
 export type DeleteMode = 'trash' | 'permanent';
 export type GroupBy = 'folder' | 'none';
-export type SortBy = 'modified' | 'size' | 'title';
+export type SortBy = 'modified' | 'oldest' | 'size' | 'title';
 
 export interface Settings {
   deleteMode: DeleteMode;
@@ -48,7 +48,7 @@ export function readSettings(): Settings {
   const settings: Settings = {
     deleteMode: oneOf(config.get('deleteMode'), ['trash', 'permanent'] as const, 'trash'),
     groupBy: oneOf(config.get('groupBy'), ['folder', 'none'] as const, 'folder'),
-    sortBy: oneOf(config.get('sortBy'), ['modified', 'size', 'title'] as const, 'modified'),
+    sortBy: oneOf(config.get('sortBy'), ['modified', 'oldest', 'size', 'title'] as const, 'modified'),
     claudeHome: path.resolve(claudeHome),
     codexHome: path.resolve(codexHome),
     claudeTempRoots: tempOverride ? tempOverride.split(path.delimiter).filter(Boolean) : defaultClaudeTempRoots(),

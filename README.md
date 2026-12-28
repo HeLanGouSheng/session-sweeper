@@ -12,14 +12,15 @@ Neither tool's VS Code extension really deletes a conversation, and doing it by 
 
 ## What it does
 
-- **One list for both tools.** Grouped by folder, with title, last use and the disk space each conversation really takes (a 200 MB transcript can sit on top of 5 GB of sub-agent logs).
+- **One list for both tools.** Grouped by folder with each folder's total disk usage, following the active sort order (last used, oldest first, size or title). Filter to the current workspace when you only want what belongs to the open folder.
 - **Search by what was said.** Finds the conversations in which you or the assistant used a phrase. Text the tools inject (reminders, memory, file contents) is ignored, so a word from a memory note does not match everything.
-- **Preview before you delete.** Opens what was said as plain text. Nothing is rendered and nothing is fetched.
+- **Preview before you delete.** Opens what was said as plain text. Nothing is rendered and nothing is fetched. Previewing during a search also surfaces matching messages from the middle of long conversations, and any conversation can be exported in full as Markdown.
 - **Complete deletion.** See [what is removed](#what-is-removed).
+- **Rule-based sweeping.** **Sweep by Rule…** gathers conversations older than 30 or 90 days, belonging to deleted project folders, archived in Codex, or smaller than 4 KB, so you can review and uncheck anything you want to keep before deleting.
 - **Never deletes what is open.** Conversations in use are marked with a lock and skipped. See [how that is detected](#how-in-use-is-detected).
 - **Recycle Bin by default.** Claude Code data is moved to the Recycle Bin / Trash, so a mistake can be undone. You can switch to permanent deletion.
 - **Leftover cleanup.** Finds what already-deleted conversations left behind: empty temp folders, orphaned snapshots, Codex review threads whose conversation is gone.
-- **Move to another machine.** Exports Claude Code conversations into one file and imports it on the other machine, where the conversation can be continued. See [moving a conversation](#moving-a-conversation-to-another-machine).
+- **Move locally or to another machine.** Move a Claude Code conversation to another folder on the same machine (**Move to Another Folder…**), or pack conversations into one file and import selected ones on another machine. See [moving a conversation](#moving-a-conversation-to-another-machine).
 - **Local only.** No telemetry, no account, and no network requests of its own. It reads, writes and deletes files on your machine; for Codex it runs Codex's own `codex delete`.
 - English and 简体中文.
 
@@ -44,8 +45,9 @@ Click the speech-bubble icon in the Activity Bar.
 - The **preview** icon next to it opens what was said, as plain text.
 - The **magnifier** in the panel title searches; the icon next to it clears the search.
 - **Leftovers**, at the bottom, has a clean-up button of its own.
-- Right-click a conversation for more: export, delete permanently, reveal the transcript file, copy the ID. The Delete key works on the selection.
-- **Import Conversations…** is in the **…** menu of the panel title.
+- Right-click a conversation for more: **Export Conversation…**, **Move to Another Folder…**, **Export as Markdown…**, **Copy Resume Command**, **Delete Permanently…**, **Reveal Transcript in File Manager**, **Copy Conversation ID**. The Delete key works on the selection.
+- Right-click a folder to delete or export all conversations inside it.
+- **Current Workspace Only**, **Sweep by Rule…** and **Import Conversations…** are in the **…** menu of the panel title.
 
 Searching, deleting, exporting, importing and cleaning up are also in the Command Palette under **Session Sweeper**.
 
@@ -96,7 +98,7 @@ Codex deletes permanently; there is no Recycle Bin for it.
 
 1. On the machine that has the conversation, right-click it and choose **Export Conversation…**. Select several first to put them into one file. The result is a single `.tgz` file, the *package*.
 2. Get the package to the other machine any way you like: a USB stick, a shared or synced folder, a file transfer.
-3. On the other machine, open the **…** menu of the panel and choose **Import Conversations…**, then pick the package. Nothing needs to be restarted for Session Sweeper; Claude Code reads its history when it starts, so reload the window if the conversation does not show there yet.
+3. On the other machine, open the **…** menu of the panel and choose **Import Conversations…**, then pick the package. If it holds more than one conversation, you can uncheck any you want to leave out before importing. Nothing needs to be restarted for Session Sweeper; Claude Code reads its history when it starts, and the completion notice offers a **Reload Window** button if the conversation does not show there yet.
 
 Exporting only reads. The conversation stays where it is; delete it afterwards if you want it moved rather than copied.
 
@@ -147,7 +149,7 @@ A check is made when the list is shown and again right before deleting.
 | --- | --- | --- |
 | `sessionSweeper.deleteMode` | `trash` | `trash` moves Claude Code data to the Recycle Bin / Trash, `permanent` deletes it. |
 | `sessionSweeper.groupBy` | `folder` | `folder` or `none`. |
-| `sessionSweeper.sortBy` | `modified` | `modified`, `size` or `title`. |
+| `sessionSweeper.sortBy` | `modified` | `modified`, `oldest`, `size` or `title`. |
 | `sessionSweeper.claude.dataDir` | | Claude Code data folder, if it is not in the usual place. |
 | `sessionSweeper.codex.dataDir` | | Codex data folder, if it is not in the usual place. |
 | `sessionSweeper.codex.executablePath` | | The Codex program to use. By default: the one bundled with the Codex extension, then the one on `PATH`. |

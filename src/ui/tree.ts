@@ -83,6 +83,8 @@ function sortSessions(sessions: SessionInfo[], sortBy: SortBy): SessionInfo[] {
     sorted.sort((a, b) => b.sizeBytes - a.sizeBytes);
   } else if (sortBy === 'title') {
     sorted.sort((a, b) => a.title.localeCompare(b.title, vscode.env.language) || b.modifiedAt - a.modifiedAt);
+  } else if (sortBy === 'oldest') {
+    sorted.sort((a, b) => a.modifiedAt - b.modifiedAt);
   } else {
     sorted.sort((a, b) => b.modifiedAt - a.modifiedAt);
   }
@@ -141,10 +143,9 @@ export class SessionTree implements vscode.TreeDataProvider<Node> {
             groups.set(session.groupKey, [session]);
           }
         }
-        // Folders in the order of their most recently used conversation.
         return [...groups.entries()]
-          .map(([key, list]): Node => ({ kind: 'group', provider: node.provider, key, sessions: list }))
-          .sort((a, b) => newest(b) - newest(a));
+          .map(([key, list]): GroupNode => ({ kind: 'group', provider: node.provider, key, sessions: list }))
+          .sort((a, b) => compareGroups(a, b, settings.sortBy));
       }
       case 'group':
         return node.sessions.map((session) => ({ kind: 'session', session }));
@@ -185,15 +186,23 @@ export class SessionTree implements vscode.TreeDataProvider<Node> {
     return item;
   }
 
-  private groupItem(node: Extract<Node, { kind: 'group' }>): vscode.TreeItem {
+  private groupItem(node: GroupNode): vscode.TreeItem {
     const folder = node.sessions.find((session) => session.cwd)?.cwd;
     const label = folder ? folderName(folder) : node.key || vscode.l10n.t('(no folder)');
+    const totalBytes = node.sessions.reduce((sum, session) => sum + session.sizeBytes, 0);
+    const pending = node.sessions.some((session) => session.sizePending) ? '+' : '';
+    const size = `${formatBytes(totalBytes)}${pending}`;
     const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Expanded);
     item.id = `group:${node.provider}:${node.key}`;
-    item.contextValue = 'group';
+    item.contextValue = `group.${node.provider}`;
     item.iconPath = vscode.ThemeIcon.Folder;
-    item.description = folder ? `${node.sessions.length} · ${folder}` : String(node.sessions.length);
-    item.tooltip = folder ?? node.key;
+    item.description = folder ? `${node.sessions.length} · ${size} · ${folder}` : `${node.sessions.length} · ${size}`;
+    const tooltip = new vscode.MarkdownString();
+    tooltip.appendMarkdown('**');
+    tooltip.appendText(folder ?? (node.key || vscode.l10n.t('(no folder)')));
+    tooltip.appendMarkdown('**\n\n');
+    tooltip.appendText(`${conversationCount(node.sessions.length)} · ${size}`);
+    item.tooltip = tooltip;
     return item;
   }
 
@@ -283,6 +292,30 @@ export class SessionTree implements vscode.TreeDataProvider<Node> {
   }
 }
 
-function newest(node: Node): number {
-  return node.kind === 'group' ? Math.max(...node.sessions.map((session) => session.modifiedAt)) : 0;
+type GroupNode = Extract<Node, { kind: 'group' }>;
+
+function newest(node: GroupNode): number {
+  return Math.max(...node.sessions.map((session) => session.modifiedAt));
+}
+
+function groupBytes(node: GroupNode): number {
+  return node.sessions.reduce((sum, session) => sum + session.sizeBytes, 0);
+}
+
+function groupLabel(node: GroupNode): string {
+  const folder = node.sessions.find((session) => session.cwd)?.cwd;
+  return folder ? folderName(folder) : node.key || vscode.l10n.t('(no folder)');
+}
+
+function compareGroups(a: GroupNode, b: GroupNode, sortBy: SortBy): number {
+  if (sortBy === 'size') {
+    return groupBytes(b) - groupBytes(a) || newest(b) - newest(a);
+  }
+  if (sortBy === 'title') {
+    return groupLabel(a).localeCompare(groupLabel(b), vscode.env.language) || newest(b) - newest(a);
+  }
+  if (sortBy === 'oldest') {
+    return newest(a) - newest(b);
+  }
+  return newest(b) - newest(a);
 }
